@@ -1,3 +1,11 @@
+## 2026-11-30: Metal black+hang -> add sweetgpu=2, scope sweetmetal_procs; userland.yml
+
+- Black+hang after `sweetmetal=1 metal_profile=1 sweetmetal_procs=* ...`: excerpts empty `gpu_grep`, no GPU fault, `SWEET FPS 0 swaps GPU0 fence0`, SpringBoard restarts; SMP not crash; only `CRASH assetsd`. NOT proven. Likely `sweetmetal_procs=*` + **no `sweetgpu=2`**. `docs/agent-progress/2026-11-30-metal-blackscreen-and-userland.yml.md`.
+- Try `tools/sweet-gpu-image.sh K T "sweetmetal=1 metal_profile=1 sweetmetal_procs=backboardd,SpringBoard sweetmetal_fddebug=sysmem gpu_ts=1"` (`sweetgpu=2` auto; `--gpupool`; `SHIM_GPUPROBE/GPUBOOT`). Diag `sweetmetal_procs=metaltest`+`metaltest`+`sweetgpu_reboot=300`. not verified-working.
+- `userland.yml` GL baseline `gpu-userland`, not Metal; use `metal.yml`. `SWEEP_REPORT`: missing `tools/sweet-gpu-userland.py`, topaz license.
+
+---
+
 ## 2026-11-29 update (gpu-k6a): Adreno 618 userland + 0175 touch
 
 - GPU Metal: `tools/metal-build.sh all`, install `$METAL_WORK/pay/`, **rebuild `ios16-root.simg`**, `tools/metal-flash-test.sh` (confirm flash!), payload `sweetgpu=2 sweetmetal=1 metal_profile=1` (+`sweetmetal_procs`,`sweetmetal_fddebug=sysmem`,`gpu_ts=1`,`sweetgpu_reboot=N`). macOS-only. Findings `2026-11-29-gpu-k6a-adreno618-and-0175-touch.md`.

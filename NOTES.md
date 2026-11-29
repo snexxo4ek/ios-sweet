@@ -1,5 +1,14 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## >>> 2026-11-30 (gpu-k6a) Metal black+hang: sweetgpu=2 + sweetmetal_procs=backboardd,SpringBoard <<<
+
+**Not proven on HW.** Findings `docs/agent-progress/2026-11-30-metal-blackscreen-and-userland.yml.md`. User ran `sweetmetal=1 metal_profile=1 sweetmetal_procs=* sweetmetal_fddebug=sysmem gpu_ts=1` (RedwoodMetal+gpu-k6a), saw `SWEET GPU: backboardd hid 0..3`+`SweetFB: copying`, then black+hang.
+- **`logs/gpu_grep.txt` EMPTY; `logs/gpu_fail_tail.txt` NO GPU/Metal/CP_HW_FAULT/SMMU fault; `SWEET FPS GPU 0 pending fence 0; 0 swaps/presents; 0 waited for GPU`; SpringBoard restarts; `SMP`≠CRASH; `SWEET FB display off/on`; only `CRASH assetsd sig6`.** `SWEET FPS`=FB swaps not Metal. `SWEET GPU: backboardd hid`+`SweetFB: copying` not in repo, not in excerpts.
+- **Cause (inference): `sweetmetal_procs=*` too broad (0160t1 sig11; allowlist default none) AND missing `sweetmetal=1`≠`sweetgpu=2`.** `sweetmetal=1`(0160) advertises; **`sweetgpu=2` starts RedwoodGPU/Adreno+pool**. `gpu_ts=1` needs GPU on. 
+- **`SWEEP_REPORT`:** known-good `sweetmetal=1 metal_profile=1`,`metal_profile=1` Apple2, `0160t1`, `sweetmetal_fddebug=sysmem`,`gpu_ts=1`,`sweetmetal_async`,`sweet_fbpool`,`SWEET_SCALE`, `raw2simg FILL`. `tools/sweet-gpu-image.sh` (**Linux OK**; needs aarch64-linux-gnu-gcc+mkbootimg+python; macOS only for RedwoodMetal): `mkadt --gpupool`, **always `sweetgpu=2`**,`cpus=8`,`sweetepoch`,`sweetfb_*`,base `rd=ufsroot0 ufsrw=1 rootrw=1`,`SHIM_GPUPROBE/SHIM_GPUBOOT`, payload+shim-boot, **NOT `sweetmetal*`/`sweetgpu_reboot`**; `SWEET_SCALE→ADT`. 
+- **Exact minimal:** `tools/sweet-gpu-image.sh KERNEL TAG "sweetmetal=1 metal_profile=1 sweetmetal_procs=backboardd,SpringBoard sweetmetal_fddebug=sysmem gpu_ts=1"` + `sweetgpu=2`; `fastboot boot`. Diagnostic `sweetmetal_procs=metaltest`+`metaltest`+`sweetgpu_reboot=300`. Not verified-working.
+- **`.github/workflows/userland.yml`** = macOS-15 GL **OpenGL-ES** baseline (`userland/build-gpu.sh`, pinned topaz+hackios-xnu-kernel, `meson/ninja/bison`, artifact `gpu-userland`, `workflow_dispatch`+push `userland/**`); **not Metal**; **`tools/sweet-gpu-userland.py` missing** (only comment; no installer); **topaz license unresolved**; `on push userland/**` triggers GL on `userland/metal` edits. **Use `metal.yml`, not userland.yml, for Adreno618 Metal; leave userland.yml.** Not run.
+
 ## >>> 2026-11-29 (gpu-k6a) Adreno 618 userland + 0175 touch + metal.yml <<<
 
 **Branch gpu-k6a; no hardware run; NOT verified-working.** Full findings `docs/agent-progress/2026-11-29-gpu-k6a-adreno618-and-0175-touch.md`; `PROJECT_STATE.md`/`NEXT_PROMPT.md` updated. Read `CLAUDE.md`, updated `README.md`, `SWEEP_REPORT.md`, `userland/`, `docs/`, `tools/metal-build.sh`, `.github/workflows/xnu.yml`.
