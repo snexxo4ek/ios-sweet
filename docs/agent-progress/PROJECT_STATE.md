@@ -35,3 +35,5 @@ Video (decoder, YUV compositing) needs its own audit and is `not-tested`.
 
 - Current phase and next step: `NEXT_PROMPT.md` (2026-11-22: metaltest 24/24 closed, cold + warm + stress on `5cf3dec`, 0181s + 0182c; next phase to pick with the user).
 - **Risk (still true):** donor license unresolved (`ios-topaz` none detected, `hackios` NOASSERTION; `hakios-metal/` is MIT). `tools/xnu-tree.sh:44-45` runs `git reset --hard` and `clean -fdx` in its `XNU_TREE` target (default `~/cxnu`), so never point it at this repository.
+
+**Update 2026-11-29 (gpu-k6a):** GPU userland + touch. Findings `docs/agent-progress/2026-11-29-gpu-k6a-adreno618-and-0175-touch.md`. Metal `tools/metal-build.sh`->`pay/`, `tools/metal-flash-test.sh`, rebuild `ios16-root.simg`; `sweetgpu=2`+`sweetmetal=1 metal_profile=1`. Patch `0175-sweet-k6a-touch-power` `check-patch.py` ok + reconstructed replay 0001-0174; NOT CI/HW. Touch edge phantoms root-cause inference + fix (reject not clamp); NOT device-verified. **Branch `gpu-k6a`; hardware sweet_k6a ldoc7 vs README/PROJECT_STATE sweet L11C; no kernel source/`gh` in checkout.**
