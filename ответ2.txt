@@ -1,0 +1,77 @@
+ 47 commands, 1 edit, 37 thoughts, 7 reads
+↳ Shell finished · cd /tmp/opencode/sandbox81 python3 - <<'PYEOF' def filter_file(patch_path, target, out_path): lines=open(patch_path).read().split('\n');out=[];i=0 while i<len(lines): …
++21 commands, 16 thoughts, 1 read
+Готово. Разобрал logs/boot.txt, исходники драйвера тачскрина и I2C из патчей 0060 / 0062 / 0063 / 0082, сверил с dtb/goodix_only.dts (+ overlay_0.dts, sweet_k6a.dts), обновил xnu/patches/0082-sweet-k6a-touch-power.patch, закоммитил (4c6473d, NOTES.md handoff UPDATE 2026-11-29b).
+Коротко: что показывает СВЕЖИЙ лог logs/boot.txt
+Сначала честное уточнение по файлам/строкам: в строках probe xfer ... irq=..., probe ... irq=..., report err=... irq=... поле irq= — это регистр GENI SE_IRQ, НЕ состояние GPIO9! 0x40000001 = SE_DONE(bit0)|SE_TX_WM_IRQ(bit30), 0x40000409 = +0x8+SE_NACK(1<<10). irq=0x409/0x40000409 в старом логе (ядро 0081) — тоже SE_IRQ, не GPIO9. Отдельно в коде читается TOUCH_GPIO_IO(9). TLMM reset=0 irq=0 vdd90=0 — readback пинов до того, как драйвер их выставил.
+В этом логе (ядро 0081 + применённый 0082):
+- SWEET TOUCH: TLMM reset=0 irq=0 vdd90=0; voting L7C through RPMh
+- RPMh → ldoc7; GT9896 probe err=0; selected GT9896 Yellowstone
+- но далее цикл SWEET TOUCH: report err=5 irq=0x40000001, и нет SWEET HID: touch N down at ....
+1. Прошёл ли RPMh-запрос на ldoc7?
+Да, в этом логе RPMh НЕ возвращает ошибку — передача завершается успешно. Точные строки:
+SWEET RPMH: rsc=0x18220000 tcs=0x18220d00 DRV=2 id=0x10100 solver=0x4010100 config=0x80008104 TCS=8 ncpt=16
+SWEET RPMH: cmd-db locator=0xc3f000c pa=0x85f20000 size=0x1078
+SWEET RPMH: cmd-db version=0x1 magic=0xc0330db checksum=0 flags=0
+SWEET RPMH: ldoc7 addr=0x41700 slave=4 aux-version=0x100 priority=0:0
+SWEET RPMH: ACTIVE TCS0 idle=0x1 control=0 enable=0 wait=0
+SWEET RPMH: ACTIVE TCS1 idle=0x1 control=0 enable=0 wait=0
+SWEET RPMH: TCS0 ACTIVE 3200 mV mode=7 enable=1 irq-enable=0x1
+SWEET RPMH: TCS0 done=1 irq=0 idle=0x1 control=0x1010000 cmd-status=0x10101/0x10101/0x10101
+SWEET RPMH: L7C ACTIVE vote complete (rail voltage requires hardware verification)
+sweet_rpmh_vreg_enable("ldoc7",3200) возвращает 0; нет SWEET TOUCH: L7C RPMh enable failed, нет EBUSY/EIO/ETIMEDOUT, нет conflicting inherited L7C request. В прежнем логе (ядро 0081, без 0082) было обратное: ldoc11 addr=0x41a00 slave=4, L11C ACTIVE vote complete, но ldoc11 на k6a не подключён к тачу → probe err=6. Это и было тогдашней причиной.
+Честная оговорка: L7C ACTIVE vote complete + cmd-status=0x10101/... доказывает завершение TCS-транзакции, но НЕ измеренное напряжение рейла — сам лог пишет (rail voltage requires hardware verification). Программно подтвердить реальные 3.2 В на VTOUCH из лога нельзя. Но косвенно: если рейла не было, GT9896 не ответил бы err=0 на 0x5d. На k6a ldoc7 = PM6150L L7C pm6150l_l7, pmic5-ldo, 3000..3300 µV, init 3000, qcom,init-mode=2; 3200 мВ в диапазоне (сток k6a берёт 3000 — можно попробовать 3000).
+2. Отвечает ли Goodix по I2C? 0x5d vs 0x14?
+Да, GT9896 отвечает на 0x5d. Не NACK. Точные строки:
+SWEET TOUCH: probe xfer addr=0x5d write len=2 stretch=1 err=0 irq=0x1 seen=0x40000001 tx=2 rx=0 status=0
+SWEET TOUCH: probe xfer addr=0x5d read len=32 stretch=0 err=0 irq=0xc000081 seen=0xc000081 tx=0 rx=32 status=0
+SWEET TOUCH: probe info reg=0x4022 len=32 err=0 irq=0xc000081 seen=0xc000081
+SWEET TOUCH: probe raw 0x4022: 39 38 39 36 00 00 00 00 03 03 00 09 00 01 00 00     <- "9896"
+SWEET TOUCH: probe raw 0x4032: 03 5d 5f ad a7 dc 10 23 00 00 28 00 0f a0 05 27
+SWEET TOUCH: probe 0x5d err=0 pid=39383936 fw=03.03.00.09 irq=0xc000081
+SWEET TOUCH: probe info reg=0x8240 len=32 err=0 irq=0xc000081 seen=0xc000081
+SWEET TOUCH: probe 0x38 err=6/6 chip-id=00:00 irq=0x40000409                       <- нет Focaltech, безобидно
+SWEET TOUCH: selected GT9896 Yellowstone, 1080x2400, poll=10ms irq-hint=0
+- pid=39383936 = ASCII 9 8 9 6; fw 03.03.00.09; 0x4022 (GOODIX_PID_REG) и 0x8240 читаются; tx=N rx=N status=0.
+- Адрес 0x5d отвечает. 0x14 (альтернативный Goodix-адрес по состоянию INT/reset) не пробуется и не нужен; 0x38 (focaltech@38) NACK err=6, это ожидаемо. Шина, GENI, packing 0063 — не проблема (proto=3, 32-бит FIFO, packing ... 0x7f8fe/0xffefe gran=0, status=0).
+- Старый признак err=6=ENXIO + SE_NACK(1<<10), tx=N rx=0, pid=a5a5a5a5, no unique supported IC из лога 0081 в этом логе отсутствует.
+Про INT-зависимый адрес (0x5d vs 0x14). Драйвер не форсирует состояние gpio9 (INT) во время reset, чтобы выбрать адрес: он делает gpio9 input + pull-up, держит reset (gpio8) low во время подачи питания, отпускает, ждёт 300 мс. На этом устройстве (и на стоковом k6a reg=<0x5d>) чип выходит на 0x5d. Если на какой-то плате INT на сбросе тянет к 0x14 — ответил бы 0x14, драйвер его не пробует (он хардкодит 0x5d; 0x38 — Focaltech). Здесь это не нужно. (gpio9 irq-flags=0x02 falling на k6a соответствует active-low INT GT9896; драйвер поллит gpio9, irq-hint=0.)
+3. Пины reset(gpio8) / irq(gpio9) / dvdd(gpio90) и тайминги сброса vs dtb/goodix_only.dts
+Совпадают. Сверка dtb/goodix_only.dts (fragment@89 gt9896@5d, + overlay_0.dts pmx_ts_*) с sweet_touch.c (0060/0062/0063):
+Параметр	k6a DTS (goodix_only.dts)	Драйвер sweet_touch.c	Вывод
+compatible	goodix,gt9896	GT9896 hardcoded	MATCH
+bus	qupv3_se7_i2c @ 0xa84000, qup11 gpio6/7, drive2, bias-disable (sleep pull-up), 100 кГц	TOUCH_SE_PA=0xa84000, touch_gpio(6/7,mux1,...), SE_SCL=100k, SE7, packing 0063	MATCH
+I2C addr	reg=<0x5d>	0x5d (alt 0x38)	MATCH
+reset gpio8	goodix,reset-gpio=<tlmm 8 0>, active-low; pmx_ts_active pull-up; suspend pull-down	touch_gpio(8,0,3,3,out,...), active-low; pull-up; drive 8	MATCH
+irq gpio9	goodix,irq-gpio=<tlmm 9 0>, interrupts=<9 0>, irq-flags=<0x02> falling; pmx_ts_active pull-up; suspend pull-down	touch_gpio(9,0,3,3,in), pull-up; polled TOUCH_GPIO_IO(9), irq-hint=0; 0071 edge	MATCH (polled vs GPIO-IRQ; не ошибка)
+dvdd gpio90	goodix,vdd-gpio=<tlmm 0x5a 0> output; (goodix,avdd-name="vtouch"; pmx_ts не трогает gpio90)	touch_gpio(90,0,0,0,out,high)	MATCH
+тайминги сброса	power-on-delay-us=0x64(100), power-off-delay-us=0x1388(5000); vendor GT9896 reset-low 2 мс→high, 5 мс+95 мс	reset low во время подачи питания, gpio90 high, +10 мс, reset low 2 мс → high → 300 мс (0062)	MATCH (строже стока)
+питание VTOUCH	vtouch-supply=<pm6150l_l7> (ldoc7, pmic5-ldo 3000..3300, init 3000, mode2)	sweet_rpmh_vreg_enable("ldoc7",3200) (0082; было ldoc11 0062)	MATCH (см. Q1)
+panel-max	k6a panel-max-x=0x21bf(8640), panel-max-y=0x4aff(19199), panel-max-id=10, панель 1080x2400 (focaltech alt <0 0 1079 2399>)	**драйвер отбрасывает `px>1079	 
+Вывод Q3: пины gpio8/gpio9/gpio90 (mux/pull/drive/out) и тайминги сброса настроены правильно относительно dtb/goodix_only.dts. Единственное k6a-расхождение — координаты (panel-max), а не пины/питание/сброс. mkadt.py трогать не нужно (не описывает тач; xiaomi,sweet vs k6a qcom,sdmmagpie/xiaomi,sweet_k6a безвредно для тача).
+4. Какой именно протокол/чип Goodix?
+compatible = "goodix,gt9896", чип Goodix GT9896, протокол "Yellowstone" (НЕ GT9886 / НЕ Berlin). dtb/goodix_only.dts: compatible="goodix,gt9896". Патч 0063 прямо пишет GT9896 is Yellowstone in Xiaomi sweet-r-oss, not the Berlin protocol. Драйвер: GOODIX_PID_REG=0x4022→"9896", GOODIX_EVENT_REG=0x4180, GOODIX_HEAD_LEN=8, GOODIX_POINT_LEN=8, big-endian checksum (sum & 0xFFFF), точки BE16, ack {0x41,0x80,0x00}; не 4-байтовый Berlin-указатель. Лог подтверждает pid=...9896, fw=03.03.00.09, selected GT9896 Yellowstone. Не GT9886. k6a goodix,firmware-version="6885b1", config-version="6885v9c"; стоковый Android заливает эту прошивку/конфиг, ios-sweet ничего не заливает (чип уже имеет рабочую прошивку; pid/fw читаются). k6a дополнительно описывает focaltech@38 альтернативу; на этом устройстве GT9896@0x5d.
+Точная причина отказа (два этапа; честно отделяю доказанное от вывода)
+Этап 1 — предыдущий лог ядра 0081 (до 0082), доказано: sweet_rpmh_vreg_enable голосовала ldoc11 (PM6150L L11C), а на sweet_k6a VTOUCH тача = ldoc7 (PM6150L L7C); strcmp(res,"ldoc11") отвергало ldoc7; VTOUCH не питался → err=6 ENXIO SE_NACK на 0x5d/0x38, pid=a5a5a5a5, no unique supported IC. Исправлено 0082 (ldoc11→ldoc7, диапазон 3000..3300).
+Этап 2 — этот лог (с 0082), доказано из лога:
+- ✅ RPMh ldoc7 успешен; ✅ I2C GT9896 err=0 pid=9896; ✅ пины/тайминги; ✅ протокол; ✅ GENI. «Отказ инициализации» (probe/init) больше НЕ происходит.
+- ❌ Остаётся SWEET TOUCH: report err=5 irq=0x40000001, без SWEET HID: touch. err=5 = EIO. irq=0x40000001 = SE_DONE|SE_TX_WM_IRQ, нет бит ошибок GENI, tx/rx чисты. Значит I2C-чтение 0x4180 проходит, и EIO возвращает touch_goodix() после чтения. Кандидаты (в коде 0060/0063):
+1. touch_checksum() заголовок 8Б@0x4180 → EIO;
+2. touch_checksum() точки n*8+2@0x4188 → EIO;
+3. n > TOUCH_MAX;
+4. валидация точки: pen (nibble 1/3), id>=TOUCH_MAX, дубль id, и на k6a жёсткий px > 1079 || py > 2399 → EIO;
+5. touch_goodix_ack() (write {0x41,0x80,0x00}) возвращает EIO.
+Из текущего logs/boot.txt точно НЕ видно, какая из проверок — водитель не печатает байты кадра; report err=5 — всё, что есть. Это честно.
+Сильнейшая, но помеченная как вывод (не доказано на железе) причина: k6a-дельта против sweet — panel-max-x=8640 / panel-max-y=19199 (сенсорное пространство GT9896 k6a) против жёсткого отбрасывания px>1079||py>2399→EIO, тогда как sweet-GT9896 отдаёт пиксели 1080x2400. NOTES.md этого проекта прямо предсказывает ровно этот сценарий: «probe returns err=0 but no touch/frames rejected -> EIO; add GT9896 coordinate scaling». Но так как report err=5 в логе идёт постоянно, нельзя из лога гарантировать, что это не checksum/framing/ack — это проверяется добавленной диагностикой (см. ниже), без чего «точную» под-проверку доказать невозможно.
+Обновлённый патч (0082)
+xnu/patches/0082-sweet-k6a-touch-power.patch (применяется после 0081; не железо-протестирован; проверено: patch -p1 применяется на восстановленном дереве-после-0081 + gcc -fsyntax-only; research/bt28/xnu/CI в чекауте нет):
+- Сохранено всё из исходного 0082: sweet_rpmh_vreg_enable("ldoc11",3200)→("ldoc7",3200), strcmp(...,"ldoc7"), mv<3000||mv>3300, L11C→L7C строки, ldoc7-механика. 3200 мВ (k6a 3000..3300; можно 3000).
+- k6a GT9896 координаты (touch_goodix, bsd/dev/sweet_touch.c): GOODIX_SENSOR_MAX_X=8640, GOODIX_SENSOR_MAX_Y=19199 (DTS panel-max), GOODIX_PANEL_MAX_X=1080, GOODIX_PANEL_MAX_Y=2400. Убран px>1079||py>2399→EIO. Пиксельные координаты проходят без изменений (sweet 1080x2400 не ломается); сырые сенсорные координаты k6a масштабируются в 1080x2400; clamp. Отброс оставлен только для pen (nibble 1/3), id>=TOUCH_MAX, дубль id.
+- Диагностика (чтобы доказать точную причину err=5): rate-limited SWEET TOUCH: event reject=checksum|n|points-read|points-checksum|point|ack len=... raw=..., печатает «почему» + сырые байты заголовка/точки + ошибку ack.
+- Не менялось: SE7 0xa84000 qup11 gpio6/7 100к packing, 0x5d (alt 0x38), gpio8 reset low 2мс→high→300мс, gpio9 pull-up/polled + 0071, gpio90, GT9896 Yellowstone, ldoc7, mkadt.py.
+Как подтвердить на k6a (CI xnu + fastboot boot, инструменты не запускал)
+1. SWEET RPMH: ldoc7 ... L7C ACTIVE vote complete (уже есть); при EBUSY conflicting inherited L7C request — очистить inherited TCS ldoc7.
+2. probe 0x5d err=0 pid=...9896; нет report err=5; event reject=... покажет точную под-проверку, если err=5 останется.
+3. SWEET HID: touch N down at X,Y, X 0..1079 / Y 0..2399; тапы работают.
+Открытые риски (не скрываю): (a) точная под-проверка EIO из текущего лога не выводится — смотреть event reject=...; (b) если reject=checksum, у k6a-прошивки (6885b1/6885v9c, ios-sweet не заливает) checksum-семантика отличается — адаптировать по напечатанным сырым байтам; (c) если reject=ack, k6a ack отличается; (d) режим координат (сырой сенсор vs пиксели) и что конкретно выдаёт k6a-GT9896 — подтвердить по raw/SWEET HID; гибрид (пиксели как есть / сенсор→масштаб) безопасен, но raw==1079 на k6a в теории неоднозначен; (e) реальное напряжение рейла не измеряется; (f) нет research/bt28/CI в этом чекауте, на железе не тестировалось.
+Нижняя строка: на sweet_k6a питание (ldoc7), I2C 0x5d GT9896-Yellowstone, reset/IRQ/dvdd-пины и тайминги, и протокол — всё в порядке после 0082; точная причина, почему report err=5 и нет тача = EIO из touch_goodix, не выводима из текущего лога; сильнейшая гипотеза = k6a panel-max 8640x19199 vs px>1079||py>2399→EIO. Обновлённый 0082 убирает жёсткий reject + масштабирует координаты + добавляет печать точной причины; собрать CI + fastboot boot и смотреть event reject= / SWEET HID: touch.

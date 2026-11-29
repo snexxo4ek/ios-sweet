@@ -1,0 +1,37 @@
+Готово — .github/workflows/metal.yml создан (workflow_dispatch, macos-15, ставит bison+gpatch, гоняет tools/metal-build.sh all, грузит $METAL_WORK/pay/ как артефакт redwood-metal через actions/upload-artifact@v4; сам workflow не запускался, он macOS-only). По tools/metal-build.sh / tools/metal-flash-test.sh / tools/sweet-gpu-image.sh.
+Короткая инструкция
+Сборка + скачивание артефакта
+gh workflow run metal.yml                 # на GitHub macOS-15
+gh run download RUN_ID -n redwood-metal -D redwood-metal
+# внутри: redwood-metal/redwood/... + redwood-metal/System/... (pay/)
+Встроить pay/ в ios16-root.img + пересобрать simg + boot. Драйвер живёт в корне iOS, payload.bin не нужен для файлов.
+ROOT=ios16-root.img; TAG=metaltest
+# --- путь 1: tools/metal-flash-test.sh (скрипт macOS: hdiutil+rsync; на Linux не запустится) ---
+METAL_WORK=$PWD/metal-work-from-artifact   # или скопировать redwood-metal/* в $METAL_WORK/pay
+tools/metal-flash-test.sh "$ROOT" shim-boot-$TAG.img "$TAG" 320   # нужен shim-boot-$TAG.img с sweetgpu_reboot=N; подтвердить перед flash userdata!
+# скрипт сам: copy pay/ -> root, raw2simg, fastboot getvar product=sweet, flash, log, return fastboot
+# --- путь 2: Linux вручную (для тебя на Linux), потом flash как у скрипта ---
+ART=$PWD/redwood-metal; PAY=$ART/redwood-metal/pay; PAY=${PAY:-$ART}
+[ -d "$PAY/redwood" ] || PAY=$ART                 # где лежат redwood/ + System/
+sudo fsck.hfsplus -fy "$ROOT"
+mkdir -p /tmp/m && sudo mount -t hfsplus -o loop,force "$ROOT" /tmp/m
+sudo cp -a "$PAY"/. /tmp/m/ && sync && sudo umount /tmp/m
+python3 tools/raw2simg.py "$ROOT" ios16-metal.simg     # или img2simg "$ROOT" ios16-metal.simg
+# оставь оригинал ios16-root.simg rollback; подтверди перед: fastboot -S 512M flash userdata ios16-metal.simg
+metal-flash-test.sh использует tools/raw2simg.py (FILL, не DONT_CARE), проверяет fastboot getvar product=sweet, fastboot boot. На Linux его hdiutil не сработает — путь 2.
+Собрать shim-boot-$TAG.img + payload с boot-args.
+tools/sweet-gpu-image.sh xnu/out-NNNN $TAG "sweetmetal=1 metal_profile=1 sweetmetal_procs=* sweetmetal_fddebug=sysmem gpu_ts=1 sweetgpu_reboot=300"
+sweet-gpu-image.sh строит ADT mkadt.py --highmem --gpupool, payload mkpayload.py --cmdline, shim SHIM_GPUPROBE SHIM_GPUBOOT, проверяет ramdisk.
+Точные boot-args для SpringBoard с аппаратным ускорением Metal (--cmdline), база + новое:
+debug=0xc serial=0 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress \
+rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin \
+ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 sweetfb_noconsole=1 sweetfb_hz=30 \
+sweetgpu=2 \
+sweetmetal=1 metal_profile=1 sweetmetal_procs=* sweetmetal_fddebug=sysmem gpu_ts=1 \
+sweetgpu_reboot=300
+- sweetgpu=2 — Adreno handoff + RedwoodGPU + GPU pool (0160/0082-gpu); обязательно.
+- sweetmetal=1 (0160, по умолчанию выкл) + metal_profile=1 (Apple2; profile0 → MPS "Failed to get MPSDevice"/SpringBoard abort) → SpringBoard через CoreAnimation→Metal на Adreno 618.
+- sweetmetal_procs=* (allowlist; по умолчанию никто; sweetmetal_procs=SpringBoard,backboardd; 0160t1 crash если отказывать при advertised plug-in). На чистом sweetmetal=1 metal_profile=1 (0160mp1) тоже работало.
+- Опц. sweetmetal_async=1, sweetmetal_commitwait=1, sweetmetal_noscissor=1, sweetmetal_f16vary=1, sweetmetal_drawwait=1, sweetmetal_nolock=1, gpu_slack=1, SWEET_SCALE=2, sweetgpu_swipe=N, sweetgpu_reboot=N, sweetepoch=, sweetfb_*. sweetgpu_reboot=N нужен tools/sweet-boot-test.sh. Тач отдельно sweettouch=1.
+- fastboot boot shim-boot-$TAG.img (RAM only).
+Честно: не проверено на устройстве; ничего не флешилось; metal_profile читается donor-драйвером; confirm before flash userdata, keep rollback .simg, never flash boot/recovery/modem/persist/fsg/fsc/dtbo/vbmeta/GPT. Commit 21f67db/21ca30b. 

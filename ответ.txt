@@ -1,0 +1,79 @@
+Я прочитал AGENTS.md и NOTES.md, сравнил стоковый DTBO с тем, что зашито в tools/mkadt.py и в патчах xnu/patches/, и разобрал лог загрузки XNU. Ниже — разбор и внесённые правки.
+0. Уточнение по файлам (важно для честности)
+- tools/mkadt.py — это генератор Apple Device Tree для XNU. Он ничего не знает про тачскрин: ни Goodix, ни I2C, ни GPIO, ни питания. /arm-io = gic, wdt, disp0; корень compatible = D22AP|iPhone10,3|xiaomi,sweet|qcom,sm7150|AppleARM. Тачскрин целиком зашит в ядре.
+- Реальные параметры Goodix прописаны не в mkadt.py, а в патче xnu/patches/0060-sweet-keys-touch-drivers.patch → bsd/dev/sweet_touch.c, с правками 0061 (размер дисплея), 0062-sweet-touch-power-battery.patch (питание через RPMh, bsd/dev/sweet_rpmh.c, bsd/dev/sweet_spmi.c, SweetBattery), 0063-sweet-goodix-geni-packing.patch (GENI FIFO packing GT9896 + отладочные probe), 0071-sweet-touch-edge.patch (SweetHIDTouch), 0058 (SweetHIDTouch/IOHIDFamily-1915).
+- Лог загрузки XNU: в этом чекауте он лежит в boot.txt (459 КБ; персистентное консольное кольцо, патч 0047) и boot.txt.bin (сырой 4 МиБ), то же в logs/. Файл boot.log в корне — не лог ядра, а 25-байтный обрывок com.apple.VoiceOverTouch. Я читал boot.txt.
+- research/bt28/xnu (исходники ядра) и research/check-patch-order.py, которые описаны в NOTES.md, в этом чекауте отсутствуют — поэтому я не собирал XNU и не гонял CI, только добавил патч и проверил, что patch -p1 применяется к восстановленному дереву. На железе не тестировалось.
+1. Стоковый sweet_k6a vs текущая конфигурация ios-sweet (sweet)
+Стоковая часть из dtb/goodix_only.dts (fragment@89, __overlay__, gt9896@5d), dtb/overlay_0.dts (__fixups__, pmx_ts_*) и dtb/sweet_k6a.dts. На k6a узел тача висит на qupv3_se7_i2c, а fragment@89 целится в qupv3_se7_i2c. В k6a ещё есть qupv3_se4_i2c@0x890000, но это другая шина (фингерпринт/т.п.), не тач.
+Параметр	sweet_k6a (сток Android DTBO)	Что сейчас в ios-sweet (sweet_touch.c/sweet_rpmh.c, mkadt.py)	Вывод
+compatible	goodix,gt9896	GT9896 захардкожен (Yellowstone; GOODIX_PID_REG=0x4022, event 0x4180, ack {0x41,0x80,0}, 0063)	ок
+Номер шины I2C	qupv3_se7_i2c = QUPV3_1, qcom,msm-name=SDMMAGPIE(SM7150); SDA gpio6, SCL gpio7, function="qup11", drive-strength 2, bias-disable (sleep: gpio, bias-pull-up)	TOUCH_SE_PA=0xa84000, qup11 на gpio6/gpio7, RCG «wrapper1 LOCAL S1 = global SE7», SE_SCL = 100 kHz, GENI packing 0063	СОВПАДАЕТ
+Адрес шины	qupv3_se7_i2c @ 0xa84000	TOUCH_SE_PA=0xa84000	СОВПАДАЕТ
+I2C-адрес контроллера	reg = <0x5d> (gt9896@5d)	touch_read(0x5d, ...), GOODIX addr 0x5d	СОВПАДАЕТ (на k6a есть альт. focaltech@38 0x38; это другой вариант железа; драйвер всё равно пробует 0x38)
+IRQ GPIO	interrupt-parent=tlmm, interrupts=<0x09 0x00>, goodix,irq-gpio=<tlmm 9 0>, goodix,irq-flags=<0x02> (falling edge); pmx_ts_active gpio9 bias-pull-up; suspend gpio9 bias-pull-down/disable	touch_gpio(9,0,3,3,in) (input, pull-up); опрос gpio9 TOUCH_GPIO_IO(9) + подсказка sweettouchirq; 0071 kIOHIDDigitizerEventFromEdgeTip	СОВПАДАЕТ (разница лишь polled vs стоковый прерывание; см. примечание про irq=0x409 ниже)
+Reset GPIO	goodix,reset-gpio=<tlmm 8 0>, active-low; pmx_ts_active gpio8 pull-up; suspend gpio8 pull-down	touch_gpio(8,0,3,3,out,...), active-low; 0062 reset-low 2 ms → high → 300 ms; сброс до и после подачи питания	СОВПАДАЕТ (k6a power-on-delay-us=0x64=100 µs, power-off-delay-us=0x1388=5000 µs)
+Цифровое питание	goodix,vdd-gpio=<tlmm 0x5a(90) 0> output-high; k6a pmx_ts_active не трогает gpio90	touch_gpio(90,0,0,0,out,high), gpio90 output-high	СОВПАДАЕТ
+Аналоговое питание (VTOUCH)	vtouch-supply=<pm6150l_l7>, goodix,avdd-name="vtouch" → PM6150L L7C, RPMh qcom,resource-name="ldoc7", qcom,regulator-type="pmic5-ldo", regulator pm6150l_l7, symbols L7C/pm6150l_l7, min 3000 µV / max 3300 µV / init 3000 µV, qcom,init-mode=2, supported 2/4; rpmh-regulator-ldoc7; на k6a ничего не использует pm6150l_l11/ldoc11 для тача	sweet_rpmh_vreg_enable("ldoc11", 3200) → PM6150L L11C, RPMh ldoc11, 2950..3400→3200 mV, mode=7(HPM)+enable; sweet_rpmh.c: `if (!res	 
+panel-max	k6a panel-max-x=0x21bf(8640), panel-max-y=0x4aff(19199), panel-max-id=10, panel-max-w/p=0x100; панель 1080x2400 (альт focaltech display-coords=<0 0 1079 2399>); firmware-version="6885b1", config-version="6885v9c"	драйвер шлёт пиксельные координаты 1080x2400 и отбрасывает кадр `px>1079	 
+2. В чём расхождение sweet vs sweet_k6a
+Оба — SM7150 (k6a base compatible="qcom,sdmmagpie", qcom,msm-name="SDMMAGPIE", pmic PM6150, PM6150L ldoc*; в k6a base-DT xiaomi,sweet_k6a в этой вырезке не видно; ios-sweet сам синтезирует xiaomi,sweet).
+- Электрически всё совпадает: шина qupv3_se7_i2c@0xa84000 (qup11 gpio6/7, 100 kHz), адрес 0x5d, IRQ gpio9 (pull-up, falling 0x02), reset gpio8 (active-low), цифровое питание gpio90.
+- Реальное отличие — питание VTOUCH: ios-sweet написан под sweet, где тач GT9896 питается от PM6150L L11C (ldoc11, ~3.2 V). На sweet_k6a VTOUCH тача = PM6150L L7C (ldoc7, pm6150l_l7, 3.0–3.3 V, сток 3.0 V). Патч 0062 голосует ldoc11, а sweet_rpmh_vreg_enable отвергает всё, кроме "ldoc11". На k6a ldoc11 (PM6150L L11C) не подключён к тачу → VTOUCH остаётся без питания, GT9896 не отвечает на I2C.
+- Вторичные отличия (не причина «не реагирует», не трогал): стоковые строки goodix,firmware-version="6885b1", config-version="6885v9c" (ios-sweet не заливает прошивку/конфиг); альтернативный focaltech@38 на k6a; единицы panel-max 8640x19199; имя совместимости; xiaomi,sweet vs k6a qcom,sdmmagpie. Отдельно: tools/mkadt.py ничего не описывает про тач, менять там нечего.
+3. Доказательство из boot.txt (что показывает твой XNU на k6a)
+SWEET TOUCH: starting in 45 s
+SWEET TOUCH: mapping GCC/TLMM/SE7
+SWEET TOUCH: gcc vote=0x41bc0bc0 rcg=0 cfg=0x100000 dfs=0x21
+SWEET TOUCH: se7 fw=0x303 proto=3 status=0 tx=0x20102964 rx=0x20104800 ios=0
+SWEET TOUCH: packing tx=0x7f8fe/0xffefe rx=0x7f8fe/0xffefe gran=0          <- 0063 OK
+SWEET TOUCH: TLMM reset=0 irq=0 vdd90=0; voting L11C through RPMh         <- до драйвинга пинов
+SWEET RPMH: rsc=0x18220000 tcs=0x18220d00 DRV=2 id=0x10100 solver=0x4010100 config=0x80008104 TCS=8 ncpt=16
+SWEET RPMH: cmd-db locator=0xc3f000c pa=0x85f20000 size=0x1078
+SWEET RPMH: cmd-db version=0x1 magic=0xc0330db checksum=0 flags=0
+SWEET RPMH: ldoc11 addr=0x41a00 slave=4 aux-version=0x100 priority=0:0   <- L11C ЕСТЬ в cmd-db k6a…
+SWEET RPMH: TCS0 ACTIVE 3200 mV mode=7 enable=1 irq-enable=0x1
+SWEET RPMH: TCS0 done=1 ... cmd-status=0x10101/0x10101/0x10101
+SWEET RPMH: L11C ACTIVE vote complete ...                                 <- …голос принят, но НЕ та рейла
+SWEET TOUCH: probe xfer addr=0x5d write len=2 stretch=1 err=6 irq=0x409 seen=0x40000409 tx=2 rx=0 status=0
+SWEET TOUCH: probe info reg=0x4022 len=32 err=6 irq=0x409 seen=0x40000409
+SWEET TOUCH: probe 0x5d err=6 pid=a5a5a5a5 fw=a5.a5.a5.a5 irq=0x40000409
+SWEET TOUCH: probe info reg=0x8240 len=32 err=6 ...
+SWEET TOUCH: probe xfer addr=0x38 write len=1 ... err=6 ...
+SWEET TOUCH: probe 0x38 err=6/6 chip-id=00:00 ...
+SWEET TOUCH: no unique supported IC (goodix=0 fts=0 dead=0); stopping
+Что это значит точно:
+- GENI SE7 исправен: proto=3, 32-битные FIFO, packing 0063 применён и readback совпал, status=0. Не проблема шины/адреса/0063.
+- RPMh исправен и на k6a: cmd-db найдена, ldoc11 найдена, TCS-транзакция done=1. Голос принят, но для не той рейлы.
+- Каждый probe получает NACK: err=6 = ENXIO (не ETIMEDOUT=60!), SE_NACK (1<<10) + SE_DONE, SE_STATUS=0, tx=N rx=0, ни одного байта с шины, pid=a5a5a5a5 (пусто). И это и 0x5d, и альт 0x38. Вывод: на 0x5d никто не отвечает → тач не запитан / удержан в reset.
+- irq=0x409 в логе — это SE_IRQ (SE_DONE|0x8|SE_NACK), не состояние GPIO9; GPIO9 читается отдельно. TLMM reset=0 irq=0 vdd90=0 — readback до того, как драйвер выставил пины.
+- mv (частота/тайминги) всё ок.
+Корневая причина (уверенно по совокупности лога + стокового DTB k6a + железа; на k6a ещё не перепроверено): голосуется PM6150L L11C (ldoc11) вместо PM6150L L7C (ldoc7) → VTOUCH не поднимается → GT9896 NACK. Всё остальное (шина/адрес/IRQ/reset/gpio90/паковка/RPMh-механика) совпадает.
+4. Внесённые минимальные правки
+Создан новый патч xnu/patches/0082-sweet-k6a-touch-power.patch (встаёт после 0081; порядок/серия не ломается; mkadt.py, reset, IRQ, шина, адрес, gpio90, тайминги, 0063 — не тронуты). Функциональное изменение — ровно одно слово + диапазон, остальное — сообщения лога:
+bsd/dev/sweet_touch.c
+- int power_error = sweet_rpmh_vreg_enable("ldoc11", 3200); → sweet_rpmh_vreg_enable("ldoc7", 3200);
+- лог voting L11C through RPMh → voting L7C through RPMh; L11C RPMh enable failed → L7C RPMh enable failed; шапка votes L11C → votes L7C.
+bsd/dev/sweet_rpmh.c
+- if (!res || strcmp(res, "ldoc11") || mv < 2950 || mv > 3400) return EINVAL; → strcmp(res, "ldoc7") + mv < 3000 || mv > 3300 (k6a ldoc7 range); сообщение expected ldoc11 and 2950..3400 mV → expected ldoc7 and 3000..3300 mV.
+- L11C→L7C в conflicting inherited ... request, ... ACTIVE vote complete, SWEET PM6150L L11C bring-up.
+Напряжение: оставлено 3200 mV (k6a ldoc7 3000–3300, сток k6a 3000, sweet 3200, GT9896 VTOUCH 3.0–3.3 В; если 3.2 не пойдёт — 3000, в диапазоне). Механика остаётся mode=7(HPM)+enable, ldoc7 на pmic5-ldo.
+Что НЕ менялось: TOUCH_SE_PA=0xa84000, qup11 gpio6/7, addr 0x5d, gpio8 reset (active-low, low 2 ms→high→300 ms), gpio9 IRQ (pull-up/falling), gpio90 digital enable, ldoc-механика rh_send, SE_*/packing 0063, SweetHIDTouch 0071, tools/mkadt.py. Изменений для тача в mkadt.py не требуется.
+5. Как собрать и проверить (по NOTES.md, железо не трогал)
+1. На полной твоей машине: research/bt28/xnu + research/preNNNN, добавить 0082-sweet-k6a-touch-power.patch в список research/check-patch-order.py, запустить его (должно «applied + MATCH»).
+2. Здесь я проверил patch -p1 ... < 0082-...patch на дереве, восстановленном из 0060+0062+0063 (sweet_touch.c) и чистом 0062 (sweet_rpmh.c): применяется чисто, ldoc11/L11C в sweet_touch.c/sweet_rpmh.c не осталось. Но XNU здесь не собирался (нет исходников).
+3. CI xnu (gh, ~8 мин, коммит main) → gh run download <id> -n xnu-kernel, собрать образ tools/mkpayload.py + shim/build.sh, fastboot boot shim/out/shim-boot-XXXX.img. Ничего деструктивного не запускал.
+4. На k6a искать в консоли: SWEET RPMH: ldoc7 addr=0x..., L7C ACTIVE vote complete, затем probe 0x5d err=0 pid=...9 8 9 6, SWEET HID: touch ..., тапы в iOS.
+6. Открытые риски / что проверить на железе (не скрываю)
+- Не протестировано на k6a. Сильная гипотеза по логу+DTB, но не доказано реальным err=0 и тапами.
+- Inherited TCS: если ABL/что-то уже оставило ACTIVE-голос на ldoc7, rh_send вернёт EBUSY conflicting inherited L7C request. Смотреть SWEET RPMH: ACTIVE TCS*; при необходимости очистить inherited-TCS ldoc7 (на sweet для ldoc11 конфликта не было).
+- Напряжение: если ldoc7 на k6a принудительно 3.0 В, 3.2 всё равно в допуске; если L7C ACTIVE vote complete есть, а err=6 остаётся — проверить, что действительно ldoc7 а не ldoc11 в cmd-db, состояние gpio8/90 и собственно GT9896 firmware.
+- Координаты (следующий шаг, НЕ в минимальном патче): k6a panel-max-x=8640, panel-max-y=19199, а драйвер отбрасывает px>1079||py>2399 → EIO. Если probe станет err=0, но кадры не приходят/отбрасываются — добавить масштабирование GT9896 raw→пиксели. На sweet текущая проверка работает; на k6a подтвердить после включения питания.
+- Протокол: k6a compatible="goodix,gt9896", firmware-version="6885b1", config-version="6885v9c"; патч 0063 считает GT9896 = Yellowstone (не Berlin). Если k6a-firmware ответит иначе — разбирать probe raw вывод 0063. Сейчас блокирует именно питание.
+- Отдельный focaltech@38 на k6a-DT — альтернативный вариант железа; драйвер всё равно пробует 0x38, но по твоему логу это GT9896 на 0x5d.
+7. Фиксация
+- Патч: xnu/patches/0082-sweet-k6a-touch-power.patch.
+- NOTES.md: добавлен handoff UPDATE 2026-11-29 (sweet_k6a touch) со всеми фактами, доказательствами из boot.txt, статусом «NOT hardware-tested», открытыми рисками и шагами CI/fastboot.
+- Коммиты локально (не пушил, dipa-studio trailer по AGENTS.md/NOTES.md, без Claude-trailer): 26e2403 (0082 + NOTES), 6fccc91 (уточнение NOTES про qcom,sdmmagpie/SDMMAGPIE=SM7150). Дампы/серийники/Apple-артефакты в git не добавлялись (dtb/, boot.*, *.dmg, *.ipsw, research/ остаются вне индекса).
+Если коротко: на sweet тач работает на PM6150L L11C ldoc11, на твоём sweet_k6a VTOUCH тача = PM6150L L7C ldoc7; шина SE7@0xa84000, адрес 0x5d, IRQ gpio9, reset gpio8, gpio90 — всё совпадает; в твоём boot.txt SE7 и RPMh живы, но ldoc11-голос не питает тач → NACK на 0x5d (ENXIO, SE_NACK, ничего не получено). Минимальная правка 0082 меняет рейлу ldoc11→ldoc7 + диапазон, оставляя 3200 мВ; mkadt.py не менять. Собрать CI + fastboot boot и проверить probe 0x5d err=0 + тапы; дальше возможна проверка масштабирования координат (panel-max 8640x19199).
+Build · Seaglass Alpha Free · 14m 3s · 117.3 tok/s
