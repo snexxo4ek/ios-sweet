@@ -1,0 +1,64 @@
+name: metal
+
+# Build the Adreno 618 Metal driver payload on a macOS runner (needs Xcode +
+# iPhoneOS SDK; cannot run on Linux). Manual: gh workflow run metal.yml
+on:
+  workflow_dispatch:
+
+env:
+  # work dir; tools/metal-build.sh reads METAL_WORK
+  METAL_WORK: ${{ github.workspace }}/metal-work
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  metal:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sw_vers
+          ls -d /Applications/Xcode*.app || true
+          XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | head -1)
+          if [ -n "$XC" ]; then
+            echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+            sudo xcode-select -s "$XC"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --find clang
+
+      - name: Dependencies
+        run: |
+          brew update
+          # metal-build.sh: gpatch (shim `patch`), bison; it also creates a
+          # python venv + `pip install meson mako pyyaml packaging`.
+          brew install bison gpatch
+          brew install meson ninja python || true
+          # Xcode 16 ships Metal as a separate toolchain component; needed for
+          # `xcrun -sdk iphoneos metal` + `metallib`. Optional: without it the
+          # script still finishes, just no default.metallib (tests 07-11,14).
+          xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Build Metal payload (tools/metal-build.sh all)
+        run: |
+          bash tools/metal-build.sh all
+        env:
+          METAL_WORK: ${{ env.METAL_WORK }}
+
+      - name: Show payload
+        run: |
+          echo "METAL_WORK=$METAL_WORK"
+          ls -laR "$METAL_WORK/pay" || true
+          (cd "$METAL_WORK/pay" && find . -type f | sort)
+
+      - uses: actions/upload-artifact@v4
+        name: Upload redwood-metal pay/
+        with:
+          name: redwood-metal
+          path: ${{ env.METAL_WORK }}/pay/
+          if-no-files-found: error
+          retention-days: 90
