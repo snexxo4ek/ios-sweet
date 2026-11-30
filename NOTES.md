@@ -1,5 +1,11 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## >>> 2026-11-30e (gpu-k6a) shim `error: 1 absolute relocations in C objects` = R_AARCH64_ABS64 `gmu_fw - 0x506d000` <<<
+
+**`SHIM_CFLAGS=-DSHIM_GPUPROBE -DSHIM_GPUBOOT shim/build.sh payload.bin`.** `shim/build.sh` `readelf -r <C objs> | grep -c ABS64`, `[ $abs = 0 ]`. **Reproduced `1`, `R_AARCH64_ABS64 gmu_fw - 506d000`, section `.rela.rodata.cst8`, `.xword gmu_fw-84332544`(=gmu_fw-0x506d000).** shim loaded arbitrary addr, NO relocation pass; only `start.o`@0 may be absolute (and `start.o` isn't checked). 
+- **Root cause `shim/gpuprobe.c` `gmu_boot`, GMU firmware copy loop: `for(o){ uint32_t w; __builtin_memcpy(&w, gmu_fw + o, 4); wr32(GMU_REG(GMU_ITCM) + o, w); }`.** `GMU_REG(o)=GPU+4*o`, `GMU_REG(GMU_ITCM)=GPU+4*0x1b400=0x506d000`. **GCC reassociates `src+o` + `dst+o` sharing `o`: `x4=gmu_fw-0x506d000`, `x0=0x506d000+o`, `x1=x4+x0`/`[x4,x0]` + `str [x0],4`, emitting `.rodata.cst8 .xword gmu_fw-GMU_REG(GMU_ITCM)`.** (`gmu_fw` extern from `gpufw.S`.) separate `dst`/`volatile` didn't help; still `.xword`. 
+- **Minimal fix `shim/gpuprobe.c`: replace loop with `copy_in(GMU_REG(GMU_ITCM), gmu_fw, fwlen);`.** `copy_in` (static, defined above, used for SQE/zap) keeps `src`/`dst` separate, no shared `o`, **adrp+add `R_AARCH64_ADR_PREL_PG_HI21/ADD_ABS_LO12_NC` only, no `.xword`.** Verified `aarch64-linux-gnu-gcc` + `readelf -r` **ABS64=0** across shim C objects incl `gpuprobe.o`. **NOT full `shim/build.sh`** (needs `mkbootimg`,`dtb`,payload, **Qualcomm `gpufw.S` `.incbin research/gpu-sweet/fw`**). NOT CI/HW. NOT 0175. 
+
 ## >>> 2026-11-30d (gpu-k6a) `SWEET GPU cx/gx gdsc 0x222001 GPU not powered (shim without SHIM_GPUBOOT?)` + `CRASH driverkitd sig 9` <<<
 
 **not proven on HW.** shim/tools only; **xnu 0175 untouched**; kernel in `xnu/out/`. Log `logs/boot_metaltest_0175.txt`. 

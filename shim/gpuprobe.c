@@ -1082,11 +1082,19 @@ static void gmu_boot(void)
 	uint32_t fwlen = (uint32_t)(gmu_fw_end - gmu_fw);
 	if (fwlen > 0x8000)
 		return;
-	for (uint32_t o = 0; o < fwlen; o += 4) {
-		uint32_t w;
-		__builtin_memcpy(&w, gmu_fw + o, 4);
-		wr32(GMU_REG(GMU_ITCM) + o, w);
-	}
+	/*
+	 * Do NOT open-code `__builtin_memcpy(&w, gmu_fw + o, 4); wr32(GMU_REG(GMU_ITCM) + o, w);`
+	 * in a tight loop. GCC reassociates `src + o` + `dst + o` into
+	 * `x = gmu_fw - GMU_REG(GMU_ITCM); read[x, x0]; write[x0]`, emitting an
+	 * 8-byte constant-pool entry `.rodata.cst8: .xword gmu_fw - GMU_REG(GMU_ITCM)`
+	 * = R_AARCH64_ABS64 `gmu_fw - 0x506d000`, which shim/build.sh's readelf
+	 * check rejects (`error: 1 absolute relocations in C objects`). The shim is
+	 * loaded at an arbitrary address with NO relocation pass, so an absolute
+	 * 64-bit pointer is invalid. copy_in() keeps `src`/`dst` separate (no shared
+	 * `o`), producing adrp+add (R_AARCH64_ADR_PREL_PG_HI21/ADD_ABS_LO12_NC)
+	 * only. copy_in() is defined above; same pattern as SQE/zap below.
+	 */
+	copy_in(GMU_REG(GMU_ITCM), gmu_fw, fwlen);
 	uint32_t w0;
 	__builtin_memcpy(&w0, gmu_fw, 4);
 	con_hex2("GMU FW", "bytes=", fwlen, "itcm0 ok=", rd32(GMU_REG(GMU_ITCM)) == w0);
