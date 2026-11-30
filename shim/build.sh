@@ -5,8 +5,23 @@ cd "$(dirname "$0")"
 CC=aarch64-linux-gnu-gcc
 OBJCOPY=aarch64-linux-gnu-objcopy
 # SHIM_CFLAGS=-DSHIM_GPUPROBE ./build.sh -> Adreno 618 probe image (gpuprobe.c)
+# SHIM_GPUBOOT (power Adreno 618 before XNU) calls gpuprobe_run(), which is
+# compiled only under SHIM_GPUPROBE (gpuprobe.c + plog.c + gpufw.S firmware
+# incbin). SHIM_GPUBOOT alone would NOT link; GPU boot needs BOTH. If a
+# caller passes -DSHIM_GPUBOOT, auto-add -DSHIM_GPUPROBE so it can't silently
+# not happen.
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra ${SHIM_CFLAGS:-}"
+case " $CFLAGS " in
+	*SHIM_GPUBOOT*)
+		case " $CFLAGS " in
+			*SHIM_GPUPROBE*) ;;
+			*) CFLAGS="$CFLAGS -DSHIM_GPUPROBE" ;;
+		esac
+		;;
+esac
 mkdir -p out
+# never leave a stale shim-boot.img from a previous build if this one fails
+rm -f out/shim-boot.img
 for f in start.S shim.c console.c mmu.c fdt.c loader.c ufs.c gpuprobe.c plog.c gpufw.S; do
 	$CC $CFLAGS -c $f -o out/${f%.*}.o
 done
