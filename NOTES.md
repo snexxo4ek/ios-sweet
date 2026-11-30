@@ -1,5 +1,13 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## >>> 2026-11-30c (gpu-k6a) 0175 CI `git apply` failed :365; dxb skips; strict-regenerated + xnu.yml guard <<<
+
+**CI `dxb/build.sh`:** `[warning] Skipping patch .../0175-sweet-k6a-touch-power.patch: error: patch failed: bsd/dev/sweet_touch.c:365; error: bsd/dev/sweet_touch.c: patch does not apply` → **SKIPS 0175 and builds kernel WITHOUT it** (matches `ldoc11`+touch err=6+no SWEET HID earlier!). 
+- **Root cause:** my old 0175 `@@-365,6` inserted `touch_event_fail` immediately after `touch_checksum` expecting `static void touch_report`. But **patch 0093-sweet-touch-move-rate (`ios-sailfish 0182`)** inserts `touch_move_gap/touch_move_last/touch_sent_*` between `touch_checksum` and `touch_report` AND rewrites `touch_report` (move-rate). Line 365 `}`→`/*0093*/`, not `touch_report`. 
+- **Reconstructed EXACT post-0174 tree** strictly: synthetic `git init`, applied ALL `xnu/patches` 0001→0174 in order with `git apply --include=bsd/dev/sweet_touch.c --include=bsd/dev/sweet_rpmh.c`, `fail=0`, sweet_touch=680 + sweet_rpmh=609. (0093 etc.) `git apply` strict baseline==real. 
+- **Regenerated `xnu/patches/0175-sweet-k6a-touch-power.patch` as STRICT `git diff`** vs reconstructed post-0174; hunks `diff --git`, `---a/+++b`, no `index`, `git apply` **no `--recount`/no `--fuzz`**. `git apply --check` STRICT OK + `git apply` applies IDENTICAL + `tools/check-patch.py` ok. touch_event_fail inserted before `touch_report` (after 0093 block). Includes 0093 touch_report untouched + k6a ldoc7 + range-reject-no-clamp + event-reject + `touch_event_fail`. Preserves prior touch fixes. 
+- **`.github/workflows/xnu.yml`:** added `Verify patch 0175` pre-check (`check-patch.py`, no CR, in `dxb/patches`); `Build` `set -o pipefail` + `tee dxb-build.log`, **fail if `Skipping patch.*0175-sweet-k6a-touch-power.patch`**; `Verify 0175 landed in tree` grep `sweet_rpmh_vreg_enable("ldoc7",3200)`, `touch_event_fail`, `GOODIX_SENSOR_MAX_X/Y`, `strcmp(res,"ldoc7")||mv<3000||mv>3300`, `L7C ACTIVE`, `PM6150L L7C`, no `ldoc11`, `test -f`. **Not CI-run here (no dxb/Xcode); NOT HW.** `dxb/build.sh` not in repo (couldn't inspect exact skip regex; matches observed message). 
+
 ## >>> 2026-11-30b (gpu-k6a) shim-boot-metal-fix black; 0175 NOT active in THIS log <<<
 
 **not proven.** `docs/agent-progress/2026-11-30-metalfix-blackscreen-0175.md`. Boot `sweetgpu=2 sweetmetal=1 metal_profile=1 sweetmetal_procs=backboardd,SpringBoard sweetmetal_fddebug=sysmem gpu_ts=1`, black+lag, `SWEET FB display off`.

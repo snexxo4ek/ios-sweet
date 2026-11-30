@@ -1,99 +1,42 @@
-# sweet_k6a (Redmi Note 12 Pro 4G, SM7150): GT9896 VTOUCH is PM6150L L7C,
-# not PM6150L L11C.
+# sweet_k6a (Redmi Note 12 Pro 4G, SM7150 / sweet_k6a; this branch gpu-k6a):
+# GT9896 VTOUCH = PM6150L L7C (ldoc7), not L11C (ldoc11). Regenerated as a
+# STRICT git diff against the exact tree produced by applying xnu/patches
+# 0001..0174 in order (git apply), so `git apply` applies 0175 with no
+# --recount / no --fuzz / no context reconstruction.
 #
-# sweet (Redmi Note 10 Pro) wires the Goodix GT9896 touch rail to PM6150L
-# L11C (RPMh resource "ldoc11"); patch 0062 votes ldoc11 @ 3200 mV. On
-# sweet_k6a the stock Android DTBO instead wires it to PM6150L L7C:
-#   goodix,gt9896 { compatible "goodix,gt9896"; reg <0x5d>;
-#     vtouch-supply = <pm6150l_l7>; goodix,avdd-name = "vtouch";
-#     goodix,vdd-gpio = <tlmm 90 0>; ... } on qupv3_se7_i2c @ 0xa84000,
-#   IRQ gpio9 (pull-up, falling edge 0x02), reset gpio8 (active-low),
-#   power-on-delay-us 100, power-off-delay-us 5000, panel-max 8640x19199,
-#   firmware-version "6885b1", config-version "6885v9c";
-#   rpmh-regulator-ldoc7 { qcom,resource-name = "ldoc7"; regulator pm6150l_l7;
-#     pmic5-ldo; min 3000uV; max 3300uV; init 3000uV; mode 2; }
-# nothing else on sweet_k6a uses pm6150l_l11 / "ldoc11" for touch.
+# sweet_touch.c + sweet_rpmh.c only. Context lines match the post-0174
+# state, INCLUDING patch 0093 (ios-sailfish 0182 touch move-rate: 0093
+# inserts touch_move_* between touch_checksum and touch_report and rewrites
+# touch_report; my touch_event_fail is inserted before `static void
+# touch_report`, NOT immediately after touch_checksum) and 0063 GOODIX_*,
+# 0072, 0082-sweet-gpu-handoff, 0097b, 0147 (sweet_touch) and 0143,0147,
+# 0154,0155,0174 + shared rh_send + sweet_rpmh_bcm_vote/_write (sweet_rpmh).
 #
-# Everything else is identical to sweet and needs no change: bus SE7
-# 0xa84000 (qup11 gpio6/7), address 0x5d (alt Focaltech 0x38), IRQ gpio9,
-# reset gpio8, digital enable gpio90, reset pulse (low 2 ms -> high),
-# 100 kHz, GENI packing (0063). mkadt.py emits no Goodix node; the driver
-# is hardcoded in bsd/dev/sweet_touch.c, power via bsd/dev/sweet_rpmh.c.
+# Power (0062 + k6a): sweet_rpmh_vreg_enable("ldoc11",3200)->("ldoc7",3200);
+# sweet_rpmh_vreg_enable strcmp(res,"ldoc11")->strcmp(res,"ldoc7"),
+# mv 2950..3400 -> mv 3000..3300 (k6a ldoc7 pmic5-ldo 3000..3300, init 3000,
+# stock 3000, GT9896 VTOUCH 3.0-3.3V); 3200 mV; L11C->L7C log strings.
+# sweet_rpmh_bcm_vote allowlist `ldoc11` (WCN3990/modem 0155/0174) NOT touched;
+# `conflicting inherited request` (rh_send_cmds 0154) NOT touched; shared
+# rh_send `conflicting inherited L11C request`->L7C (LOG ONLY).
+# NOTE `SWEET GPU`/`SWEET GPU handoff` 0082 uses sweet_rpmh_* NOT ldoc11-for-
+# touch; ldoc11->ldoc7 here is ONLY sweet_rpmh_vreg_enable (touch).
 #
-# Observed on sweet_k6a (boot.txt, kernel through 0081): GENI SE7 healthy
-# (fw=0x303 proto=3, 32-bit FIFOs, packing 0x7f8fe/0xffefe gran=0), RPMh
-# works (cmd-db ok, "ldoc11 addr=0x41a00 slave=4", TCS0 3200 mV mode=7
-# enable=1 done=1), vote completes, then every probe NACKs:
-#   probe xfer addr=0x5d write len=2 err=6 irq=0x409 seen=0x40000409 tx=2 rx=0
-#   probe 0x5d err=6 pid=a5a5a5a5 ... probe info reg=0x4022/0x8240 err=6
-#   probe 0x38 err=6/6 ... no unique supported IC
-# err=6 = ENXIO, SE_NACK (1<<10) set, no byte received => no IC on 0x5d.
-# Root cause: voting L11C (ldoc11), which on sweet_k6a is not wired to
-# touch; VTOUCH (L7C/ldoc7) is left unpowered. sweet_rpmh_vreg_enable also
-# hard-rejects anything but "ldoc11".
-#
-# Minimal fix: vote ldoc7 @ 3200 mV (in k6a 3000..3300 range; stock init
-# 3000; sweet uses 3200; GT9896 VTOUCH 3.0-3.3 V). NOT yet hardware-tested.
-#
-# ---- sweet_k6a update (logs/boot.txt, kernel 0081 + 0082 applied) ----
-#
-# (a) Power now works. sweet_rpmh_vreg_enable("ldoc7",3200) succeeds:
-#   SWEET RPMH: ldoc7 addr=0x41700 slave=4 ...
-#   SWEET RPMH: TCS0 ACTIVE 3200 mV mode=7 enable=1 ...
-#   SWEET RPMH: TCS0 done=1 irq=0 idle=0x1 ... cmd-status=0x10101/0x10101/0x10101
-#   SWEET RPMH: L7C ACTIVE vote complete ...
-#   (message only proves TCS completion; rail voltage needs hardware check;
-#    no `L7C RPMh enable failed`, no EBUSY/EIO/ETIMEDOUT).
-#
-# (b) I2C now works. GT9896 answers at 0x5d; probe reads succeed:
-#   probe xfer addr=0x5d ... err=0 ... tx=N rx=N status=0
-#   probe info reg=0x4022 len=32 err=0 ... raw 0x4022: 39 38 39 36 00 00 00 00 03 03 00 09 ...
-#   probe 0x5d err=0 pid=39383936 fw=03.03.00.09 ...   ("9896" = GT9896)
-#   probe 0x38 err=6/6 ...                              (no Focaltech; harmless)
-#   selected GT9896 Yellowstone, 1080x2400, poll=10ms
-#
-# (c) REMAINING FAILURE: `SWEET TOUCH: report err=5 irq=0x40000001` repeated.
-# err=5 = EIO; irq=0x40000001 = GENI SE_DONE(bit0)|SE_TX_WM_IRQ(bit30),
-# NO GENI error bits, tx/rx counts clean. Reads at GOODIX_EVENT_REG 0x4180
-# complete on the bus; EIO is returned by touch_goodix() AFTER the reads:
-#   - touch_checksum() header (8B @0x4180) or points (n*8+2 @0x4188),
-#   - n > TOUCH_MAX,
-#   - point validation, and on k6a the hard reject `px > 1079 || py > 2399`,
-#   - touch_goodix_ack() (write {0x41,0x80,0x00}) returning EIO.
-# The current log does NOT print which, so the exact sub-check is not
-# provable from logs/boot.txt alone. Known sweet_k6a delta vs sweet: stock
-# k6a DTS goodix,panel-max-x=0x21bf(8640) panel-max-y=0x4aff(19199) sensor
-# space vs driver pixel range 1080x2400 reject -> EIO; sweet GT9896 outputs
-# 1080x2400 pixels. NOTES.md predicts exactly "probe err=0 but frames
-# rejected -> EIO" and asks for GT9896 coordinate scaling.
-#
-# ---- fix added by this update ----
-# sweet_touch.c touch_goodix():
-#   * k6a GT9896 coordinate handling: accept sensor-space coords up to
-#     panel-max 8640x19199; pixel-range input passed through UNCHANGED
-#     (sweet 1080x2400 keeps working); raw sensor coords scaled down to
-#     1080x2400; clamped; no longer hard-reject px>1079||py>2399. Still
-#     rejects pen (nibble 1/3), id>=TOUCH_MAX, duplicate id.
-#   * rate-limited `SWEET TOUCH: event reject=...` printing WHY a frame
-#     was rejected + raw header/point bytes + ack error, so the exact EIO
-#     sub-check (checksum vs n vs point vs ack) is visible on next boot;
-#     `SWEET TOUCH: report err=5` alone was insufficient.
-# Unchanged (already correct on k6a per DT + log): SE7 bus 0xa84000 qup11
-# gpio6/7 100kHz packing, addr 0x5d (alt 0x38), gpio8 reset active-low
-# 2ms low->high->300ms, gpio9 pull-up (polled; k6a irq-flags 0x02 falling;
-# `irq=` is GENI SE_IRQ not GPIO9), gpio90 digital enable, GT9896
-# Yellowstone protocol (PID 0x4022 "9896", event 0x4180, ack 0x41 0x80 0,
-# big-endian checksum; NOT Berlin/GT9886), ldoc7 rail. mkadt.py untouched.
-#
-# NOT hardware-tested. If `event reject=checksum` appears, k6a firmware
-# (6885b1/6885v9c on Android; ios-sweet uploads no firmware/config)
-# checksum semantic differs; raw bytes printed are enough to adapt. If
-# reject=n/point/ack, adapt GT9896 framing. Nothing about RPMh/I2C/pins
-# needs to change.
-# Confirm on k6a: probe 0x5d err=0 pid=...9896; no `report err=5`;
-# `SWEET HID: touch N down at X,Y`, X 0..1079 Y 0..2399; taps work.
-#
-# Original minimal 0082 power fix retained below; k6a touch hunks added.
+# Touch (k6a GT9896 Yellowstone; goodix,gt9896; PID 0x4022 "9896"; event
+# 0x4180; ack {0x41,0x80,0x00}; NOT Berlin/GT9886; panel-max 8640x19199
+# k6a vs sweet 1080x2400; k6a goodix firmware 6885b1/6885v9c not uploaded):
+#   - remove hard reject `px>1079||py>2399 -> EIO`;
+#   - reject out-of-range `px>8640-1||py>19199-1` (ack + event reject=range +
+#     EIO) instead of clamping garbage to a screen edge (no phantom/random);
+#   - scale ONLY valid raw k6a sensor coords *1080/8640, *2400/19199;
+#   - pixel-range passthrough; keep pen(1/3)/id>=TOUCH_MAX/dup + checksum +
+#     touch_goodix_ack + 0093 move-rate touch_report (unchanged);
+#   - rate-limited `SWEET TOUCH: event reject=checksum|n|points-read|
+#     points-checksum|point|range|ack len=... raw=...`;
+#     `SWEET TOUCH: event reject=...`, plus 0175 ldoc7, produce `SWEET HID`.
+# NOT hardware-tested. `tools/check-patch.py` ok. `git apply --check` on
+# reconstructed post-0174 tree passes.
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
 @@ -1,7 +1,7 @@
@@ -105,7 +48,7 @@
   * No firmware/config upload or direct PMIC writes. Only IC data write:
   * zero to GT9896's event status after reading a report. See touch2/report.md.
   */
-@@ -37,6 +37,12 @@
+@@ -38,6 +38,12 @@ void sweet_touch_init(void);
  #define GOODIX_EVENT_REG 0x4180u
  #define GOODIX_HEAD_LEN  8u
  #define GOODIX_POINT_LEN 8u
@@ -118,9 +61,9 @@
  
  #define SE_STATUS       0x040u
  #define SE_MCLK         0x048u
-@@ -365,6 +371,23 @@
- 	return (sum & 0xffffu) == touch_be16(buf + len - 2);
- }
+@@ -374,6 +380,23 @@ touch_checksum(const uint8_t *buf, unsigned len)
+ static uint64_t touch_move_gap, touch_move_last;
+ static int touch_sent_x[TOUCH_MAX], touch_sent_y[TOUCH_MAX];
  
 +/* Rate-limited diagnostics for the k6a report path: which EIO check fired. */
 +static void
@@ -142,7 +85,7 @@
  static void
  touch_report(uint32_t mask, const int *x, const int *y)
  {
-@@ -401,21 +424,26 @@
+@@ -416,21 +439,26 @@ touch_goodix(void)
  		return 0; /* no new touch frame: retain current contacts */
  	}
  	if (!touch_checksum(buf, GOODIX_HEAD_LEN)) {
@@ -169,7 +112,7 @@
  			return EIO;
  		}
  	}
-@@ -425,15 +453,38 @@
+@@ -440,15 +468,38 @@ touch_goodix(void)
  		unsigned px = touch_be16(p + 2), py = touch_be16(p + 4);
  		/* Low nibble 1/3 denotes pen data in the vendor parser. */
  		if ((p[0] & 15u) == 1u || (p[0] & 15u) == 3u || id >= TOUCH_MAX ||
@@ -209,7 +152,7 @@
  	if (!err) {
  		touch_report(mask, x, y);
  	}
-@@ -569,15 +616,15 @@
+@@ -584,15 +635,15 @@ touch_thread(void *arg, wait_result_t result)
  	if (!touch_clocks() || !touch_se_init()) {
  		goto out;
  	}
@@ -228,6 +171,7 @@
  		goto out;
  	}
  	touch_gpio(90, 0, 0, 0, true, true); /* board digital power enable */
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
 --- a/bsd/dev/sweet_rpmh.c
 +++ b/bsd/dev/sweet_rpmh.c
 @@ -1,5 +1,5 @@
@@ -237,7 +181,7 @@
   * Sole XNU apps-DRV owner, called from thread context with deep idle disabled.
   * No sleep/wake programming, SPMI writes, GIC handler, or timeout recovery.
   */
-@@ -234,7 +234,7 @@
+@@ -248,7 +248,7 @@ rh_send(uint32_t address, unsigned mv)
  		for (unsigned c = 0; c < rh_ncpt; ++c) {
  			if ((enabled & (1u << c)) &&
  			    (rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE) & ~15u) == address) {
@@ -246,7 +190,7 @@
  				return EBUSY;
  			}
  		}
-@@ -320,7 +320,7 @@
+@@ -334,7 +334,7 @@ rh_send(uint32_t address, unsigned mv)
  		return EIO;
  	}
  	rh_poisoned = false;
@@ -255,7 +199,7 @@
  	return 0;
  }
  
-@@ -328,8 +328,8 @@
+@@ -451,8 +451,8 @@ int
  sweet_rpmh_vreg_enable(const char *res, unsigned mv)
  {
  	/* Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources. */

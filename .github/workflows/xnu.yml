@@ -69,12 +69,44 @@ jobs:
           xcodebuild -version
           xcrun --find iig
 
+      - name: Verify patch 0175 (cheap pre-checks; strict git apply happens in tree)
+        run: |
+          python3 tools/check-patch.py xnu/patches/0175-sweet-k6a-touch-power.patch
+          # no carriage returns (CI git apply skips those), file exists in series
+          ! grep -q $'\r' xnu/patches/0175-sweet-k6a-touch-power.patch
+          ls dxb/patches/0175-sweet-k6a-touch-power.patch
+
       - name: Build
         working-directory: dxb
         env:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
-        run: bash build.sh
+        run: |
+          set -o pipefail
+          # darwin-xnu-build prints "[warning] Skipping patch ..." and KEEPS GOING
+          # for a patch that does not `git apply`. Capture output; 0175 must not be skipped.
+          bash build.sh 2>&1 | tee "$GITHUB_WORKSPACE/dxb-build.log"
+          if grep -qE 'Skipping patch.*0175-sweet-k6a-touch-power\.patch' "$GITHUB_WORKSPACE/dxb-build.log"; then
+            echo "::error::patch 0175-sweet-k6a-touch-power.patch was skipped (does not git-apply); refusing to build kernel without it"
+            exit 1
+          fi
+
+      - name: Verify 0175 landed in the tree (fail build if not)
+        working-directory: dxb
+        run: |
+          set -e
+          test -f xnu/bsd/dev/sweet_touch.c
+          test -f xnu/bsd/dev/sweet_rpmh.c
+          # strict, no recount/fuzz artifacts: our patch `git apply --check`-clean against 0001-0174
+          grep -q 'sweet_rpmh_vreg_enable("ldoc7", 3200)' xnu/bsd/dev/sweet_touch.c
+          grep -q 'touch_event_fail' xnu/bsd/dev/sweet_touch.c
+          grep -q 'GOODIX_SENSOR_MAX_X 8640u' xnu/bsd/dev/sweet_touch.c
+          grep -q 'GOODIX_SENSOR_MAX_Y 19199u' xnu/bsd/dev/sweet_touch.c
+          grep -q 'strcmp(res, "ldoc7") || mv < 3000 || mv > 3300' xnu/bsd/dev/sweet_rpmh.c
+          grep -q 'SWEET RPMH: L7C ACTIVE vote complete' xnu/bsd/dev/sweet_rpmh.c
+          grep -q 'SWEET PM6150L L7C bring-up' xnu/bsd/dev/sweet_rpmh.c
+          ! grep -q 'sweet_rpmh_vreg_enable("ldoc11", 3200)' xnu/bsd/dev/sweet_touch.c
+          echo "patch 0175 verified in dxb/xnu tree"
 
       - name: Package build tree for local compiles
         if: always()
