@@ -1,5 +1,12 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## >>> 2026-11-30g (gpu-k6a) boot_latest SWEET_SCALE=3 sweetddr=1 hz60; SWEET FB copy 21-63ms; chronod+CollectionsPoster; sweetmetal_procs parse OK; GMEM <<<
+
+- **Q1 `SWEET FB copy`.** `SWEET FB copy` avg ~21-63ms max ~43-87ms! SWEET FPS swaps high but presents low; GPU0. `SWEET_SCALE=3`. **flags `sweetfb_hz`(0116/0117), `sweetfb_scale`(0158; `sweetfb_scale=2/1/0`, `sweetfb_scale=3` 828x1792 0172), `SWEET_SCALE`(mkadt `--scale2/--xr/--xr-x-art`, `sweet-gpu-image`), `sweetfb_filter`(0167 nearest default/bilinear=1), `sweetfb_native`, `sweetfb_*`(0163,0168,0169,0170,0172), `sweet_fbpool`, `sweetfbflip=1`(0170 page-flip; still copies; no tearing), `SWEET FB copy`.** can't claim measured scale winner. 
+- **Q2 sweetnull.** `sweetnull`(0048 `sweet_null_names[128]`, `sweetnull=-`, tee `/dev/null`, `|name|`) **NOT disable!** `sweetnull=chronod,CollectionsPoster` only log noise. `sweet-root-tweaks.py launchd()` `_PanicOnCrash→_PanicOnCrasX`, remove `com.apple.CommCenter`; NOT chronod/CollectionsPoster. **chronod `CRASH sig11 far0 ns2`, `Too many corpses`. `CollectionsPoster` (0157 PosterBoard appex) exec.** disable by removing LaunchDaemons/appex + `_PanicOnCrash`; `sweetnull` no. 
+- **Q3 sweetmetal_procs parse OK.** `userland/metal/0002`, NOT `0160`. `RW_ALLOW_KEY sweetmetal_procs=`, `RW_ALLOW_MAX 16`, exact `getprogname`, `*`, boundary `at[-1]==' '`, `strcspn`, `kern.bootargs` args[1024], `dispatch_once`, `sysctlbyname`, `rw_print Metal device allowed/not offered`. **NOT truncated; NOT first-2-only; `Metal device allowed` only backboardd+SpringBoard in log; `MobilePhone`/`MobileSlideShow`/`Preferences` exec'd + in args + list≤16, but `initWithAcceleratorPort` NOT called + no Metal lines; NOT `rw_allow_decide` failure; other cause (apps `MTLCompilerService`/`AppleM2ScalerCSCDriver`/`assetsd`/not reaching Metal/dispatch_once/blank non-Metal).** `0160` only `sweetmetal`. 
+- **GMEM.** `sweetmetal_fddebug=sysmem` no tiling hurts; `0164 gpu_slack=1`; `SWEEP_REPORT` GMEM+`gpu_slack` no faults; **forced GMEM loses 0170g**; k6a `sysmem` 60Hz; can't claim stability. 
+
 ## >>> 2026-11-30f (gpu-k6a) working Adreno618 Metal desktop; perf SWEET FB copy ~30-46ms; apps blank; lock-sweep; touch 0175 edges <<<
 
 **not verified-working.** `logs/gpu_perf_grep.txt`. `SWEEP_REPORT`+0157-0174+userland/metal. 
