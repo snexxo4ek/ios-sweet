@@ -1,5 +1,13 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## >>> 2026-11-30b (gpu-k6a) shim-boot-metal-fix black; 0175 NOT active in THIS log <<<
+
+**not proven.** `docs/agent-progress/2026-11-30-metalfix-blackscreen-0175.md`. Boot `sweetgpu=2 sweetmetal=1 metal_profile=1 sweetmetal_procs=backboardd,SpringBoard sweetmetal_fddebug=sysmem gpu_ts=1`, black+lag, `SWEET FB display off`.
+- **Q1 can't confirm RedwoodMetal.bundle + /redwood/lib/libredwoodair.dylib loaded; no `SWEET METAL`, no dyld/AMFI/Sandbox block, no CRASH, can't verify HFS+ paths from excerpts.** `metalfix_grep`={FPS,THERM}, `metalfix_tail`={FPS,RPMH,THERM,TOUCH}. Sandbox/AMFI permissive per SWEEP.
+- **Q2 `SWEET FPS 0 swaps/0 presents GPU0 fence0`, SMP not CRASH, no `SWEET METAL`; NOT proven missing `sweetmetal_async`/`sweet_fbpool=1`/`SWEET_SCALE=2`.** `SWEET FB display off` no first frame. `SWEET FPS`≠Metal. 
+- **Q3 `metalfix_grep.txt` NO `SWEET HID`.** **`metalfix_tail`: `SWEET RPMH ldoc11`+`L11C ACTIVE`, touch `err=6 pid=a5a5a5a5 no unique supported IC` => PATCH 0175 NOT ACTIVE in this kernel!** Need re-apply 0175 (after 0001-0174), rebuild, expect ldoc7+L7C+`probe 0x5d err=0 pid=9896`+`SWEET HID`+no `event reject`. 
+- **Next minimal:** `sweet-gpu-image.sh K metaltest "sweetmetal=1 metal_profile=1 sweetmetal_procs=metaltest sweetmetal_fddebug=sysmem gpu_ts=1 sweetmetal_passlog=1 sweetgpu_reboot=300 ..."` + `metaltest`, THEN `sweetmetal_procs=backboardd,SpringBoard`. extras `sweetmetal_async=1 sweet_fbpool=1 SWEET_SCALE=2 gpu_slack=1` later. `sweetgpu=2` auto. NOT verified-working.
+
 ## >>> 2026-11-30 (gpu-k6a) Metal black+hang: sweetgpu=2 + sweetmetal_procs=backboardd,SpringBoard <<<
 
 **Not proven on HW.** Findings `docs/agent-progress/2026-11-30-metal-blackscreen-and-userland.yml.md`. User ran `sweetmetal=1 metal_profile=1 sweetmetal_procs=* sweetmetal_fddebug=sysmem gpu_ts=1` (RedwoodMetal+gpu-k6a), saw `SWEET GPU: backboardd hid 0..3`+`SweetFB: copying`, then black+hang.
