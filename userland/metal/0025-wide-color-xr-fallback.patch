@@ -1,0 +1,418 @@
+Subject: metal 0025: serve the XR family as BGRA8, not as CAMetalLayerInvalid
+
+CoreAnimation asks a CAMetalLayer for MTLPixelFormat 552/554 (BGRA10_XR / BGR10_XR,
+and their private 550/551/553/555 siblings) whenever it believes the display has an
+extended range. The kernel already makes those surfaces ordinary eight-bit BGRA
+(xnu/patches/0087, by fourcc), but the driver refused the descriptor, so
+-[CAMetalLayer nextDrawable] got a nil texture and QuartzCore raised
+
+  CAMetalLayerInvalid: unsupported extended range format
+
+which is the wallpaper-poster crash loop of 0186r (AegirPoster) and a latent one for
+every application that opens a wide-colour layer. This patch serves the family as what
+the memory actually is, instead of refusing it.
+
+Library (tools/mesa/air/air_metal.c): 94 and 550-555 join rwa_pixel_formats as
+PIPE_FORMAT_B8G8R8A8_UNORM/_SRGB. The Metal-visible format does not change, so a
+texture's -pixelFormat and a pipeline's attachment still say 554, and texture and
+pipeline keep agreeing; only the memory layout is the eight-bit one the kernel made.
+The two formats whose FourCC the kernel does NOT substitute stay refused by name, with
+the sentence saying why: 90 (RGB10A2Unorm, 'R10k') and, until the kernel change below
+lands, 552 if its surface comes back 'w40a'.
+
+Driver (userland/src/redwooddrawable.m): rwd_format_of_metal now returns 'BGRA'/4 for a
+substituted format instead of -1, and says so once per process. A surface that came back
+as something else still fails the describe comparison, which names both FourCCs.
+
+MTLDevice (userland/src/redwoodmetal.m): the selectors UIKit applications ask and this
+device did not answer -- supportsRenderTargetTextureRotation,
+minimumLinearTextureAlignmentForPixelFormat:, counter sampling, binary archives,
+dynamic libraries, rasterisation rate maps, shared textures, events, default sample
+positions, and the tile-pipeline entry points -- each answered with Metal's own failure
+value. newEvent/newSharedEvent return nil rather than an object that would claim
+ordering this port does not do; the command buffer's encode of an event is already a
+no-op, so nil is safe there.
+
+Kernel (xnu/patches/0087): add 'w40a' (0x77343061), the FourCC of
+MTLPixelFormatBGRA10_XR (552), to the BGRA substitution. 'w30r'/'l10r'/'w30R'/'b3a8'
+were already there.
+
+Not changed: MTLPixelFormatRGBA16Float (115). It is not refused: the drawable table
+maps it to 'RGhA' at eight bytes a texel, and the library serves it as
+PIPE_FORMAT_R16G16B16A16_FLOAT. Substituting it with 80 would be wrong rather than
+coarser, because a 115 texel is twice the size: over a real 'RGhA' surface the import
+would take the surface's eight-bytes-a-texel pitch for a four-byte texture, and an
+ordinary 115 texture's replaceRegion:/getBytes: rows are eight bytes a texel too. The
+drawable path substitutes only when the described surface is BGRA, which is not what
+'RGhA' comes back as -- so the rule is memory-first, not format-first.
+
+Also in this work, outside the patch: tools/sweet-root-tweaks.py writes
+com.apple.CoreAnimation DeepFramebuffer=NO and WideColor=NO, so CA stops asking for the
+family before a surface is made. Not built, not flashed, not device-verified.
+
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+index d5933d8..7da5921 100644
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -853,13 +853,17 @@ texture_type_name(unsigned type)
+  * wrong.
+  *
+  * What is deliberately absent is everything packed into a 32-bit word -- RGB10A2Unorm,
+- * RG11B10Float, RGB9E5, the XR formats. Those names order their channels by one
+- * convention and Gallium's by another, and a mistake there does not fail: it shifts a
+- * channel by two bits in a texture that still looks like a texture. docs/air.md has
+- * both shapes of that already -- zero printed as clamp_to_border by one of Apple's own
+- * binaries while it means clamp_to_zero (3.3), and three shaders that "passed" against
+- * a 2D texture bound where they sample a 3D one (5). A declined format is one sentence;
+- * an almost-right one is a wrong picture nobody reports.
++ * RG11B10Float, RGB9E5. Those names order their channels by one convention and Gallium's
++ * by another, and a mistake there does not fail: it shifts a channel by two bits in a
++ * texture that still looks like a texture. docs/air.md has both shapes of that already --
++ * zero printed as clamp_to_border by one of Apple's own binaries while it means
++ * clamp_to_zero (3.3), and three shaders that "passed" against a 2D texture bound where
++ * they sample a 3D one (5). A declined format is one sentence; an almost-right one is a
++ * wrong picture nobody reports.
++ *
++ * THE XR FAMILY IS ABSENT FOR A DIFFERENT REASON, and by metal 0025 it is not absent at
++ * all: 94 and 550-555 are served as the eight-bit BGRA the kernel actually makes of
++ * their surfaces. That entry explains itself where the formats are listed.
+  *
+  * THE FOUR PACKED 16-BIT FORMATS ARE HERE, and they were the same refusal until the
+  * convention on each side was read rather than assumed. The window server asks for one
+@@ -960,6 +964,37 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
+    { 124, "MTLPixelFormatRGBA32Sint",      PIPE_FORMAT_R32G32B32A32_SINT },
+    { 125, "MTLPixelFormatRGBA32Float",     PIPE_FORMAT_R32G32B32A32_FLOAT },
+ 
++   /* APPLE'S EXTENDED-RANGE FORMATS, SERVED AS EIGHT-BIT BGRA (metal 0025).
++    *
++    * 94 and 550-555 are the wide-colour formats CoreAnimation asks a CAMetalLayer for
++    * when it believes the display has an extended range: BGR10A2 (94), the private
++    * 550/551, BGRA10_XR (552/553) and BGR10_XR (554/555). The kernel this port runs
++    * substitutes the FourCCs they name -- 'l10r', 'b3a8', 'w40a', 'w30r' -- with
++    * ordinary 'BGRA' of the same geometry (xnu/patches/0087), so the memory behind
++    * such a surface is eight bit a texel whatever the descriptor says.
++    *
++    * A texture made to the asked-for format over that memory would write ten-bit
++    * values into eight-bit texels and compute wrong colours, which is why this library
++    * used to refuse them by name. That refusal is not survivable for the one caller
++    * that matters: the application only wanted a drawable, gets nil, and CoreAnimation
++    * raises CAMetalLayerInvalid ("unsupported extended range format"). So each is
++    * served as what the memory actually is. The picture keeps its colours and loses
++    * the low bits the panel cannot show. The Metal-visible format does not change, so
++    * a render pipeline made for 554 and a texture made for 554 agree as they always
++    * did -- the substitution is in the memory layout, not in the enumeration.
++    *
++    * 90 (RGB10A2Unorm) is deliberately NOT here: the kernel does not substitute its
++    * FourCC, so its memory really is ten-bit, and BGRA8 over it would be a wrong
++    * picture rather than a coarser one.
++    */
++   {  94, "MTLPixelFormatBGR10A2Unorm",    PIPE_FORMAT_B8G8R8A8_UNORM },
++   { 550, "a private XR format (550)",     PIPE_FORMAT_B8G8R8A8_UNORM },
++   { 551, "a private XR format (551)",     PIPE_FORMAT_B8G8R8A8_SRGB },
++   { 552, "MTLPixelFormatBGRA10_XR",       PIPE_FORMAT_B8G8R8A8_UNORM },
++   { 553, "MTLPixelFormatBGRA10_XR_sRGB",  PIPE_FORMAT_B8G8R8A8_SRGB },
++   { 554, "MTLPixelFormatBGR10_XR",        PIPE_FORMAT_B8G8R8A8_UNORM },
++   { 555, "MTLPixelFormatBGR10_XR_sRGB",   PIPE_FORMAT_B8G8R8A8_SRGB },
++
+    /* Depth and stencil. These are in the same table because a depth texture is a
+     * texture (air_metal.h) and every caller asks for one the same way; what the format
+     * changes is which binding it can have and how its texels are read, and both of
+@@ -1134,10 +1169,11 @@ pixel_format_refusal(unsigned f)
+       return "MTLPixelFormatBGRA4Unorm, which Metal.framework's own enumeration carries at "
+              "44 and this device's MTLPixelFormat.h does not declare at all: a format no "
+              "public header names is one whose layout nothing here can read";
+-   if (f >= 90 && f <= 94)
+-      return "one of Metal's formats packed into a 32-bit word (RGB10A2, RG11B10, RGB9E5, "
+-             "BGR10A2), whose field order and bias this library will not guess: an error of "
+-             "two bits in a channel is a picture, not a failure";
++   if (f >= 90 && f <= 93)
++      return "one of Metal's formats packed into a 32-bit word (RGB10A2Unorm, RGB10A2Uint, "
++             "RG11B10Float, RGB9E5Float), whose field order and bias this library will not "
++             "guess: an error of two bits in a channel is a picture, not a failure. "
++             "BGR10A2Unorm (94) is in the table because the kernel makes its surfaces BGRA";
+    if (f >= 130 && f <= 153)
+       return "one of the BC compressed formats, whose texels come in blocks this library "
+              "cannot make and whose rows are not rows of pixels";
+@@ -1170,9 +1206,6 @@ pixel_format_refusal(unsigned f)
+    if (f >= 250 && f <= 262)
+       return "a depth or stencil format of Metal's enumeration that this library has no "
+              "Gallium equivalent for by name";
+-   if (f >= 552 && f <= 555)
+-      return "one of Apple's extended-range XR formats, which has no Gallium equivalent at "
+-             "all";
+    return "not a value of MTLPixelFormat this library knows: either a format newer than the "
+           "iOS 16.5 SDK's or none at all";
+ }
+diff --git a/userland/src/redwooddrawable.m b/userland/src/redwooddrawable.m
+index 1c3afac..8bc5f3e 100644
+--- a/userland/src/redwooddrawable.m
++++ b/userland/src/redwooddrawable.m
+@@ -362,20 +362,32 @@ rwd_surface_fits_adreno(const struct rwd_surface *surface, unsigned bytes_per_pi
+  * authority for what this import can serve is therefore NOT CAMetalLayer's list but what one
+  * linear plane can be. Hence the refusals below say what they are refusing.
+  *
+- * Two families are in the table and then refused, each for its own measured reason:
++ * Two families needed a decision of their own:
+  *
+- *   the XR formats (550-555, and 94)   the kernel substitutes 'w30r', 'l10r', 'w30R' and
+- *       'b3a8' with 'BGRA' of the same geometry (MiniIOSurface.cpp:466-479), so a ten-bit
+- *       surface asked for comes back eight-bit and a texture made to the asked-for format
+- *       would compute wrong colours into it rather than fail;
+- *   the YCbCr formats (500-629)        two planes, and nothing on this port has ever carried
+- *       a second plane. See rwd_format_of_metal for the three things that would be needed.
++ *   the XR formats (94, 550-555)   the kernel substitutes 'l10r', 'w30r', 'w40a' and
++ *       'b3a8' with 'BGRA' of the same geometry (MiniIOSurface.cpp:466-479), so a
++ *       ten-bit surface asked for comes back eight-bit. Making a texture to the
++ *       asked-for format over it would compute wrong colours rather than fail, so the
++ *       original choice was to refuse -- and refusing is what makes CoreAnimation
++ *       raise CAMetalLayerInvalid ("unsupported extended range format") in an
++ *       application that only wanted a drawable. metal 0025 serves them as what the
++ *       surface actually is, BGRA8, and says so once in the log. The Metal-visible
++ *       format does not change: -[RedwoodMetalTexture pixelFormat] and a pipeline's
++ *       attachment still say 554, and the compiler library maps 554 to BGRA8 too
++ *       (tools/mesa/air/air_metal.c), so texture and pipeline keep agreeing.
++ *
++ *       A surface that comes back as something else -- 552's 'w40a' before the kernel
++ *       patch was extended -- still fails the describe comparison below, which names
++ *       both FourCCs.
++ *   the YCbCr formats (500-629)    two planes, and nothing on this port has ever
++ *       carried a second plane. See rwd_format_of_metal for the three things that
++ *       would be needed.
+  */
+ struct rwd_format {
+ 	unsigned metal;
+ 	uint32_t fourcc;
+ 	unsigned bytes_per_pixel;
+-	int substituted;      /* the kernel turns this FourCC into something else */
++	int substituted;      /* the kernel turns this FourCC into ordinary BGRA */
+ 	const char *name;
+ };
+ 
+@@ -387,14 +399,14 @@ static const struct rwd_format rwd_formats[] = {
+ 	{  80, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm" },
+ 	{  81, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm_sRGB" },
+ 	{  90, 'R10k', 4, 0, "a ten-bit RGB format" },
+-	{  94, 'l10r', 4, 1, "a ten-bit RGB format" },
++	{  94, 'l10r', 4, 1, "MTLPixelFormatBGR10A2Unorm" },
+ 	{ 115, 'RGhA', 8, 0, "MTLPixelFormatRGBA16Float" },
+-	{ 550, 'b3a8', 4, 1, "a ten-bit XR format" },
+-	{ 551, 'b3a8', 4, 1, "a ten-bit XR format" },
+-	{ 552, 'w40a', 4, 1, "a ten-bit XR format" },
+-	{ 553, 'w40a', 4, 1, "a ten-bit XR format" },
+-	{ 554, 'w30r', 4, 1, "a ten-bit XR format" },
+-	{ 555, 'w30r', 4, 1, "a ten-bit XR format" },
++	{ 550, 'b3a8', 4, 1, "a private XR format (550)" },
++	{ 551, 'b3a8', 4, 1, "a private XR format (551)" },
++	{ 552, 'w40a', 4, 1, "MTLPixelFormatBGRA10_XR" },
++	{ 553, 'w40a', 4, 1, "MTLPixelFormatBGRA10_XR_sRGB" },
++	{ 554, 'w30r', 4, 1, "MTLPixelFormatBGR10_XR" },
++	{ 555, 'w30r', 4, 1, "MTLPixelFormatBGR10_XR_sRGB" },
+ };
+ 
+ int
+@@ -408,14 +420,30 @@ rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc, unsigned *byt
+ 			continue;
+ 		}
+ 		if (f->substituted) {
+-			rwd_say(why, why_size, "pixel format %u is %s, whose surface this "
+-			    "kernel makes as ordinary BGRA of the same geometry "
+-			    "(MiniIOSurface.cpp substitutes '%c%c%c%c'); a texture of the asked-"
+-			    "for format over such a surface would write wrong colours rather "
+-			    "than fail, so it is refused", metal_pixel_format, f->name,
+-			    (char)(f->fourcc >> 24), (char)(f->fourcc >> 16),
+-			    (char)(f->fourcc >> 8), (char)f->fourcc);
+-			return -1;
++			/*
++			 * metal 0025: served as the eight-bit BGRA the kernel made of this
++			 * surface, instead of refused. The asked-for format stays in the
++			 * descriptor and in a pipeline's attachment -- the compiler library
++			 * maps 550-555 to BGRA8 as well -- so the substitution is invisible
++			 * above this file except in the picture's precision.
++			 */
++			static int told;
++
++			if (!told) {
++				told = 1;
++				printf("redwooddrawable: pixel format %u (%s) is served as "
++				       "BGRA8: this kernel makes its surface ordinary BGRA "
++				       "(xnu 0087), and refusing it made CoreAnimation raise "
++				       "CAMetalLayerInvalid (metal 0025)\n",
++				       metal_pixel_format, f->name);
++			}
++			if (fourcc != NULL) {
++				*fourcc = 'BGRA';
++			}
++			if (bytes_per_pixel != NULL) {
++				*bytes_per_pixel = 4;
++			}
++			return 0;
+ 		}
+ 		if (fourcc != NULL) {
+ 			*fourcc = f->fourcc;
+@@ -458,26 +486,24 @@ rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc, unsigned *byt
+ 	 * The list of what IS served is built from the table rather than written out beside it.
+ 	 * That is not neatness: a sentence listing numbers next to a table of numbers drifts the
+ 	 * moment one of them changes, and this very sentence had 90 in the wrong half of it
+-	 * before the table was read again.
++	 * before the table was read again. Since 0025 every entry in the table is served (the
++	 * XR ones as BGRA8), so there is one list now.
+ 	 */
+-	char served[160] = "", refused[160] = "";
+-	size_t sn = 0, rn = 0;
++	char served[160] = "";
++	size_t sn = 0;
+ 
+ 	for (size_t i = 0; i < sizeof(rwd_formats) / sizeof(rwd_formats[0]); i++) {
+-		char *into = rwd_formats[i].substituted ? refused : served;
+-		size_t *at = rwd_formats[i].substituted ? &rn : &sn;
+-		int wrote = snprintf(into + *at, (rwd_formats[i].substituted ? sizeof(refused)
+-								            : sizeof(served)) - *at,
+-		    "%s%u", *at ? ", " : "", rwd_formats[i].metal);
++		int wrote = snprintf(served + sn, sizeof(served) - sn, "%s%u",
++		    sn ? ", " : "", rwd_formats[i].metal);
+ 
+ 		if (wrote > 0) {
+-			*at += (size_t)wrote;
++			sn += (size_t)wrote;
+ 		}
+ 	}
+ 	rwd_say(why, why_size, "pixel format %u is not one this import can lay over a single "
+-	    "linear plane. It serves %s; it refuses %s because this kernel substitutes BGRA for "
+-	    "those FourCCs, and 500-629 because they are two planes", metal_pixel_format, served,
+-	    refused);
++	    "linear plane. It serves %s (the XR family as BGRA8, which is what this kernel "
++	    "makes of those surfaces); 500-629 are refused because they are two planes",
++	    metal_pixel_format, served);
+ 	return -1;
+ }
+ 
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+index 500feca..427f34f 100644
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -3900,6 +3900,125 @@ rw_varyings_said(unsigned mode)
+  * API's own failure value, so a caller finds out by the rule Metal already has, rather than
+  * by a selector that does not exist. */
+ - (id)newFence                                      { return nil; }
++
++/*
++ * metal 0025: the selectors UIKit's own applications ask for.
++ *
++ * These are not new capabilities; they are answers. MobileSlideShow, MobilePhone and the
++ * other UIKit applications reach Metal far later than SpringBoard does, and by then they
++ * have usually asked a device whether it can do something and built a plan around the
++ * answer. An unimplemented selector is not a "no" -- it is an unrecognized selector, which
++ * is an uncaught exception and a process launchd restarts. So each question a UIKit
++ * application is known to ask is answered here, with the failure value Metal itself
++ * defines for it, and a comment says which is a real answer and which is a placeholder.
++ *
++ * The tile and mesh entries matter for the same reason and answer nil: this device has no
++ * tile memory and no mesh pipeline, and there is nothing else honest to say.
++ */
++- (BOOL)supportsRenderTargetTextureRotation
++{
++	/* Nothing here rotates a render target; the surface is scanned out as it was drawn. */
++	return NO;
++}
++
++- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)format
++{
++	(void)format;
++	/* The Adreno's row alignment, the same 64 the drawable import insists on. A per-format
++	 * figure belongs to Mesa; this one is right for every format the import serves. */
++	return 64;
++}
++
++- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point
++{
++	(void)point;
++	return NO;   /* no counter sample buffers are made below, so nothing can be sampled */
++}
++
++- (id)newCounterSampleBufferWithDescriptor:(id)descriptor error:(NSError **)error
++{
++	(void)descriptor;
++	return [self fail:error with:@"MTLCounterSampleBuffer needs counter sampling this "
++				    @"device does not implement"];
++}
++
++- (id)newBinaryArchiveWithDescriptor:(id)descriptor error:(NSError **)error
++{
++	(void)descriptor;
++	return [self fail:error with:@"binary archives are not implemented by this device"];
++}
++
++- (id)newDynamicLibrary:(id)library error:(NSError **)error
++{
++	(void)library;
++	return [self fail:error with:@"dynamic libraries are not implemented by this device"];
++}
++
++- (id)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error
++{
++	(void)url;
++	return [self fail:error with:@"dynamic libraries are not implemented by this device"];
++}
++
++- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)count
++{
++	(void)count;
++	return NO;
++}
++
++- (id)newRasterizationRateMapWithDescriptor:(id)descriptor
++{
++	(void)descriptor;
++	return nil;
++}
++
++- (id)newSharedTextureWithHandle:(id)handle
++{
++	(void)handle;
++	return nil;   /* nothing here shares a texture between processes */
++}
++
++/* Events: this driver has no GPU-side event, and the command buffer's encode of one is
++ * already a no-op (its queue runs command buffers in commit order, so there is no ordering
++ * left for an event to add). nil is Metal's failure value and every use of a nil event is
++ * therefore a no-op as well; a real object would claim coordination this port does not do.
++ */
++- (id)newEvent                                      { return nil; }
++- (id)newSharedEvent                                 { return nil; }
++
++- (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count
++{
++	/* supportsSampleCount: answers yes for one sample only, so the only pattern anything
++	 * here can use is the centre. The array is still filled for the larger counts, because
++	 * a caller that ignores that answer must not read uninitialised positions. */
++	for (NSUInteger i = 0; i < count; i++) {
++		positions[i] = (MTLSamplePosition){ 0.5f, 0.5f };
++	}
++}
++
++- (id)newRenderPipelineStateWithTileDescriptor:(id)descriptor
++				      options:(NSUInteger)options
++				   reflection:(id *)reflection
++					error:(NSError **)error
++{
++	(void)descriptor; (void)options;
++	if (reflection != NULL) {
++		*reflection = nil;
++	}
++	return [self fail:error with:@"tile shaders need tile memory this device does not have"];
++}
++
++- (void)newRenderPipelineStateWithTileDescriptor:(id)descriptor
++					 options:(NSUInteger)options
++			       completionHandler:(void (^)(id, NSError *))completionHandler
++{
++	(void)descriptor; (void)options;
++	if (completionHandler != nil) {
++		completionHandler(nil, [NSError errorWithDomain:@"RedwoodMetal" code:1
++						       userInfo:nil]);
++	}
++}
++
+ /*
+  * The one method -[CAMetalLayer nextDrawable] asks of a device (docs/metal.md 10.46):
+  * allocate_drawable_texture builds an ordinary MTLTextureDescriptor, sets its private

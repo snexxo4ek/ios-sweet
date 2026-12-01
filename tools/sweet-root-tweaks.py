@@ -21,6 +21,10 @@ screen (image versions v8-v14 in NOTES.md):
                   NULL OpenGL function without a GPU -> mediaserverd crash loop)
   SpringBoard     BKNoWatchdogs (one slow CPU path, no scene-create watchdog
                   kills), no cloud-configuration UI
+  QuartzCore      DeepFramebuffer/CAEnableDeepFramebuffer and WideColor off in
+                  com.apple.CoreAnimation: CoreAnimation stops asking for an
+                  XR/deep-framebuffer CAMetalLayer format, so no ten-bit surface
+                  is even made
   Setup           skipped: SetupDone, SetupFinishedAllSteps, SetupVersion 11,
                   mini-buddy flags off
   activation      mobileactivationd data ark seeded; the actual Activated state
@@ -137,6 +141,18 @@ def main():
         'BKNoWatchdogs': True,
         'FBLaunchWatchdogExceptions': {'com.apple.purplebuddy': 100.0},
         'MCForceShowCloudConfigurationUI': False})
+    # metal 0025. QuartzCore reads these from its own domain in every process that links
+    # it; 0186r wrote CA keys into com.apple.backboardd only, where nothing reads them. The
+    # two names asked for are DeepFramebuffer/WideColor; the long spelling of the first is
+    # the one METAL_FINDINGS section 4 read out of QuartzCore's binary, so it is written too
+    # (an unknown key costs nothing). With these NO the wide-colour gate is shut before a
+    # surface is made, which is cheaper than the driver's substitution of 550-555 and is the
+    # same switch the reference flipped in its device tree (artwork-display-gamut sRGB).
+    # Not device-verified here.
+    merge_pref(root, 'com.apple.CoreAnimation', {
+        'DeepFramebuffer': False,
+        'CAEnableDeepFramebuffer': False,
+        'WideColor': False})
     merge_pref(root, 'com.apple.purplebuddy', {
         'SetupDone': True, 'SetupFinishedAllSteps': True, 'SetupVersion': 11,
         'daemonizeNeedsToRun': False})

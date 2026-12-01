@@ -1,3 +1,16 @@
+## 2026-12-01 (gpu-k6b): XR fallback landed as metal 0025 + kernel 0087 + CA prefs (NOT device-verified)
+
+- New patch `userland/metal/0025-wide-color-xr-fallback.patch` (next after 0024; full 0001-0025 replay passes on donor `a79ff07`):
+  - `air_metal.c`: 94 + 550-555 => `PIPE_FORMAT_B8G8R8A8_UNORM/_SRGB`; Metal-visible format stays 554, so texture/pipeline still agree.
+  - `redwooddrawable.m`: substituted formats served as `'BGRA'`/4 instead of refused, one `redwooddrawable: pixel format ...` line per process.
+  - `redwoodmetal.m`: MTLDevice answers UIKit asks (rotation NO, linear alignment 64, counter sampling NO, binary archives/dynamic libraries/rate maps/shared textures nil, events nil, default sample positions, tile pipelines nil).
+  - `xnu/patches/0087`: add `'w40a'` (552) to the BGRA substitution — **kernel rebuild required for 552 only**.
+  - `tools/sweet-root-tweaks.py`: `com.apple.CoreAnimation` `DeepFramebuffer=NO`, `WideColor=NO`.
+- **115 (RGBA16Float) is not substituted.** It is already served as `'RGhA'`/RGBA16Float; a 115->80 table mapping would halve the texel size and mis-stride both imports and `replaceRegion:`. If 115 is the real failure, the fix is a kernel `'RGhA'`->BGRA substitution plus a 115->80 drawable/pipeline mapping, not this patch.
+- Next, cheapest first: (1) `SWEET_GAMUT=srgb` RAM boot (the reference's own lever, already committed); (2) root with the two CA prefs; (3) CI-dispatch `metal.yml` for 0025, then a RAM boot with 0025 + kernel 0087 and `sweetnull=AegirPoster,MobileSlideShow`, grepping `redwooddrawable: pixel format` and confirming no `CAMetalLayerInvalid`. No build/flash/device yet.
+
+---
+
 ## 2026-12-01 (gpu-k6a): touch edge full-range 0071+0175 (NOT device-verified)
 
 - Clamp = patch **0058** `x>1079/y>2399`, then `+fOffX/fOffY`, `/fLogicalW/H` (+0129/0172 scaled) => edge `lx=0/fLogicalW-1/ly=0/fLogicalH-1` unreachable; top-shade swipe fails + phantoms.
@@ -39,4 +52,4 @@ Batch 2 (Dana ports: haptics, speaker, glyph rows, wallpaper XR format) only aft
 
 - Reference answer: hakios-ref refuses 550-555 in the Metal driver, substitutes 'w30r'/'b3a8'->BGRA in the kernel, and above all writes `/product artwork-display-gamut = "sRGB"` so MobileGestalt's `HasExtendedColorDisplay` (the XR gate) is false; the wallpaper itself is a CA CollectionsPoster, not Metal. It never sets `CAEnableDeepFramebuffer`.
 - Here the ADT keeps D22AP's **P3**, so CA/UIKit believe in extended range while every surface is 8-bit BGRA (0087): AegirPoster asks for an XR CAMetalLayer format and dies with `CAMetalLayerInvalid` (0186r). Candidate root cause.
-- New lever, default off: `SWEET_GAMUT=srgb` (`tools/mkadt.py --gamut-srgb`) writes gamut `sRGB`. A/B rung (reversible RAM boot): `SWEET_GAMUT=srgb SWEET_SCALE=2 SWEETFB_HZ=60 tools/sweet-gpu-image.sh <kernel> <tag> "0185b args + sweetnull=AegirPoster"`. Expect: no `unsupported extended range format`, no XR surface formats, poster/wallpaper without the crash loop. If unchanged: per-process CA prefs in `.GlobalPreferences` + springboard/AegirPoster domains (never backboardd only); driver-side XR fallback last, the reference refuses it on purpose.
+- New lever, default off: `SWEET_GAMUT=srgb` (`tools/mkadt.py --gamut-srgb`) writes gamut `sRGB`. A/B rung (reversible RAM boot): `SWEET_GAMUT=srgb SWEET_SCALE=2 SWEETFB_HZ=60 tools/sweet-gpu-image.sh <kernel> <tag> "0185b args + sweetnull=AegirPoster"`. Expect: no `unsupported extended range format`, no XR surface formats, poster/wallpaper without the crash loop. If unchanged: per-process CA prefs (now in `sweet-root-tweaks.py`) in `com.apple.CoreAnimation`; the driver-side XR fallback is now implemented as **metal 0025** (550-555 served as BGRA8) with the kernel `'w40a'` addition in 0087. The reference refuses 550-555 on purpose, so 0025 is our workaround, not their answer; `--gamut-srgb` stays the primary lever.
