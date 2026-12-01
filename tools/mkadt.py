@@ -3,6 +3,7 @@
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem]
+[--gpupool] [--scale2] [--xr|--xr-x-art] [--wlan] [--amp] [--gamut-srgb]
 """
 import hashlib, os, struct, sys
 
@@ -77,7 +78,7 @@ def node(name, props=(), children=()):
 GPU_POOL_SIZE = 0x10000000
 
 
-def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wlan=False, amp=False, xr=False, x_art=False):
+def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wlan=False, amp=False, xr=False, x_art=False, gamut_srgb=False):
     # --xr (batch 1, SPEC_BATCH1-2026-11-28.md): 828x1792 @2x, the iPhone XR / 11 class (414x896 pt);
     # kernel 0172 selects it from disp0's canvas. Identity and /product stay the iPhone X's.
     scale2 = scale2 or xr
@@ -252,6 +253,19 @@ def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wla
         # 828x1792 also presents the iPhone XR artwork class: subtype 1792, @2x.
         xr_art = {'artwork-device-subtype': u32(1792), 'artwork-scale-factor': u32(2)}
         product_props = [(k, xr_art.get(k, v)) for k, v in product_props]
+    # --gamut-srgb: /product artwork-display-gamut "sRGB" instead of the iPhone X's "P3".
+    # The panel is eight bits a colour and the kernel makes every surface BGRA (patch
+    # 0087), but the P3 tree makes MobileGestalt answer HasExtendedColorDisplay true:
+    # CoreAnimation then asks for Apple's ten-bit extended-range formats (550-555, a
+    # wide-gamut iPhone's 'w30r'/'b3a8' surfaces), which the Metal driver refuses at the
+    # descriptor (air_metal.c) while the kernel hands back plain BGRA — so the poster
+    # aborts with CAMetalLayerInvalid, "unsupported extended range format" (0186r).
+    # hakios-ref makes the same substitution in its own device tree for the same reason
+    # (arch/arm64/boot/src/devicetree.c: "the gamut is the framebuffer's, not the
+    # iPhone's P3"). Off by default: one change a boot.
+    if product_props and gamut_srgb:
+        product_props = [(k, cstr('sRGB') if k == 'artwork-display-gamut' else v)
+                         for k, v in product_props]
     product = [node('product', [ph()] + product_props)] if product_props else []
 
     # Panic log region. /pram reg = <phys size>; it sits just above the
@@ -276,7 +290,7 @@ def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wla
 if __name__ == '__main__':
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
                  gpupool='--gpupool' in sys.argv, scale2='--scale2' in sys.argv, xr='--xr' in sys.argv or '--xr-x-art' in sys.argv, x_art='--xr-x-art' in sys.argv, amp='--amp' in sys.argv,
-                 wlan='--wlan' in sys.argv)
+                 wlan='--wlan' in sys.argv, gamut_srgb='--gamut-srgb' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

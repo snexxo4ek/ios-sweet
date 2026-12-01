@@ -13,7 +13,9 @@ K=${1:?kernel dir}; T=${2:?tag}; EXTRA=${3:-}; HZ=${SWEETFB_HZ:-30}; SER=${SWEET
 EPOCH=${SWEET_EPOCH:-$(date +%s)}
 cd "$(dirname "$0")/.."
 # SWEET_SCALE=2: 0129's experimental 750x1624 @2x frame (the kernel follows the ADT, 0138)
-python3 -I tools/mkadt.py shim/out/sweet-gpupool.adt --highmem --gpupool $([ "${SWEET_SCALE:-3}" = 2 ] && echo --scale2)$([ "${SWEET_SCALE:-3}" = xr ] && echo " --xr")$([ "${SWEET_SCALE:-3}" = xrx ] && echo " --xr-x-art") ${SWEET_WLAN:+--wlan} ${SWEET_AMP:+--amp}
+# SWEET_GAMUT=srgb: /product artwork-display-gamut "sRGB" instead of the iPhone X's "P3"
+# (--gamut-srgb): keeps CoreAnimation off the ten-bit XR formats the Metal driver refuses.
+python3 -I tools/mkadt.py shim/out/sweet-gpupool.adt --highmem --gpupool $([ "${SWEET_SCALE:-3}" = 2 ] && echo --scale2)$([ "${SWEET_SCALE:-3}" = xr ] && echo " --xr")$([ "${SWEET_SCALE:-3}" = xrx ] && echo " --xr-x-art") $([ "${SWEET_GAMUT:-p3}" = srgb ] && echo "--gamut-srgb ")${SWEET_WLAN:+--wlan} ${SWEET_AMP:+--amp}
 B="debug=0xc serial=$SER cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 sweetfb_noconsole=1 sweetfb_hz=$HZ sweetgpu=2 sweetepoch=$EPOCH $EXTRA"
 echo "boot-args: $B"
 python3 -I tools/mkpayload.py "$K/kernel.development.sweet" shim/out/sweet-gpupool.adt "shim/out/payload-$T.bin" --cmdline "$B" | tail -2

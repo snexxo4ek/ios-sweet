@@ -34,3 +34,9 @@ Lines unchanged by the CA prefs on the root. 0171 says GPU queue 15 us, exec 0.4
 3. rdar later, only with a cheap copy (fast path for 806->1080 or no scaling); never ship the general copy again.
 4. Optional: restore `com.apple.backboardd.plist` original (scratchpad copy) on the next root flash — prefs did nothing for the lines.
 Batch 2 (Dana ports: haptics, speaker, glyph rows, wallpaper XR format) only after 1-2. Measure cost before batching a display change.
+
+## Wallpaper/Gallery XR formats (research 2026-12-01; NOT device-tested)
+
+- Reference answer: hakios-ref refuses 550-555 in the Metal driver, substitutes 'w30r'/'b3a8'->BGRA in the kernel, and above all writes `/product artwork-display-gamut = "sRGB"` so MobileGestalt's `HasExtendedColorDisplay` (the XR gate) is false; the wallpaper itself is a CA CollectionsPoster, not Metal. It never sets `CAEnableDeepFramebuffer`.
+- Here the ADT keeps D22AP's **P3**, so CA/UIKit believe in extended range while every surface is 8-bit BGRA (0087): AegirPoster asks for an XR CAMetalLayer format and dies with `CAMetalLayerInvalid` (0186r). Candidate root cause.
+- New lever, default off: `SWEET_GAMUT=srgb` (`tools/mkadt.py --gamut-srgb`) writes gamut `sRGB`. A/B rung (reversible RAM boot): `SWEET_GAMUT=srgb SWEET_SCALE=2 SWEETFB_HZ=60 tools/sweet-gpu-image.sh <kernel> <tag> "0185b args + sweetnull=AegirPoster"`. Expect: no `unsupported extended range format`, no XR surface formats, poster/wallpaper without the crash loop. If unchanged: per-process CA prefs in `.GlobalPreferences` + springboard/AegirPoster domains (never backboardd only); driver-side XR fallback last, the reference refuses it on purpose.
