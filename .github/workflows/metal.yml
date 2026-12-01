@@ -36,8 +36,7 @@ jobs:
           brew update
           # metal-build.sh: gpatch (shim `patch`), bison; it also creates a
           # python venv + `pip install meson mako pyyaml packaging`.
-          brew install bison gpatch
-          brew install meson ninja python || true
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install bison gpatch meson ninja
           # Xcode 16 ships Metal as a separate toolchain component; needed for
           # `xcrun -sdk iphoneos metal` + `metallib`. Optional: without it the
           # script still finishes, just no default.metallib (tests 07-11,14).
