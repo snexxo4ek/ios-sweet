@@ -57,3 +57,16 @@
  	}
  	dispatchEvent(collection);
  	collection->release();
+@@ -505,8 +505,10 @@
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	/* 0071+0175: no 1080x2400 panel clamp. The presented display is
++	 * fLogicalW x fLogicalH with fOffX/fOffY pad; edge contacts are
++	 * snapped to the full 0..fLogicalW-1 / 0..fLogicalH-1 range in
++	 * SweetHIDTouch::touch (0175) so iOS sees screen-edge swipes. */
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];

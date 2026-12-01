@@ -1,3 +1,11 @@
+## 2026-12-01 (gpu-k6a): touch edge full-range 0071+0175 (NOT device-verified)
+
+- Clamp = patch **0058** `x>1079/y>2399`, then `+fOffX/fOffY`, `/fLogicalW/H` (+0129/0172 scaled) => edge `lx=0/fLogicalW-1/ly=0/fLogicalH-1` unreachable; top-shade swipe fails + phantoms.
+- Fix: **0071** removes clamp; **0175** ordered hunk clamp+snap panel edge->`0..fLogicalW-1/0..fLogicalH-1`, recompute `moved`. `check-patch.py` 158/158 + ordered `git apply` replay. NOT CI/HW. Rebuild kernel (`tools/xnu-tree.sh`+`sweet-gpu-image.sh`, apply 0001->0175 strict; **`boot_latest.txt` = 0175 active** (`voting L7C`,`ldoc7`,`L7C ACTIVE`,no `event reject`,GT9896 `probe 0x5d err=0`); `probe 0x38 err=6`=focaltech not k6a; `L11C/ldoc11`+no-`SWEET HID` case=`logs/boot_metaltest_0175.txt`), boot RAM, expect `L7C`+`SWEET HID`+no `event reject` range + edge swipe from `ly=0`. Actual boot `SWEET_SCALE=2` 750x1624 (not 1125x2436). `touch_focaltech` untouched. Rung reversible.
+- Reference `/home/rukozhop/hakios-ref` = Linux; `goodix.c` `x>=max_x?65535:x*65535/max_x`; `components/statusbar` not `status-bar`.
+
+---
+
 ## 2026-11-30: Metal black+hang -> add sweetgpu=2, scope sweetmetal_procs; userland.yml
 
 - Black+hang after `sweetmetal=1 metal_profile=1 sweetmetal_procs=* ...`: excerpts empty `gpu_grep`, no GPU fault, `SWEET FPS 0 swaps GPU0 fence0`, SpringBoard restarts; SMP not crash; only `CRASH assetsd`. NOT proven. Likely `sweetmetal_procs=*` + **no `sweetgpu=2`**. `docs/agent-progress/2026-11-30-metal-blackscreen-and-userland.yml.md`.

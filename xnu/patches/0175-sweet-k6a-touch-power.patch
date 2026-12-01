@@ -217,3 +217,23 @@ diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
  		return EINVAL;
  	}
  	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -519,4 +519,15 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+-	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
++	/* 0175 + 0071: no panel-space clamp. Clamp in the presented
++	 * fLogicalW x fLogicalH display to the full 0..fLogicalW-1 /
++	 * 0..fLogicalH-1 range, and snap a contact at a panel edge to the
++	 * very edge so iOS recognises edge swipes (notification centre /
++	 * control centre pulls, home / app-switcher) from screen edge. */
++	IOFixed nx_max = (IOFixed)(((int64_t)(fLogicalW - 1) << 16) / fLogicalW);
++	IOFixed ny_max = (IOFixed)(((int64_t)(fLogicalH - 1) << 16) / fLogicalH);
++	if (nx < 0) { nx = 0; } else if (nx > nx_max) { nx = nx_max; }
++	if (ny < 0) { ny = 0; } else if (ny > ny_max) { ny = ny_max; }
++	if (x <= 0) { nx = 0; } else if (x >= 1080 - 1) { nx = nx_max; }
++	if (y <= 0) { ny = 0; } else if (y >= 2400 - 1) { ny = ny_max; }
++	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+ 		IOLockUnlock(fLock);
+ 		return;
