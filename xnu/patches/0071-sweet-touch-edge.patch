@@ -23,13 +23,17 @@
  	IOFixed fX[SWEET_TOUCH_FINGERS];
  	IOFixed fY[SWEET_TOUCH_FINGERS];
  };
-@@ -462,6 +471,10 @@
+@@ -462,6 +471,14 @@
  		IOLockUnlock(fLock);
  		return;
  	}
 +	if (!was && down) {
-+		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
-+		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		/* Edge test in presented frames: panel + fOff -> fLogicalW/H. */
++		int lx = x + fOffX, ly = y + fOffY;
++		fEdge[finger] = lx < SWEET_TOUCH_EDGE_PX || lx > fLogicalW - 1 - SWEET_TOUCH_EDGE_PX ||
++		    ly < SWEET_TOUCH_EDGE_PX || ly > fLogicalH - 1 - SWEET_TOUCH_EDGE_PX;
++	} else if (!down) {
++		fEdge[finger] = false; /* not sticky across release / next touch */
 +	}
  
  	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
