@@ -1,3 +1,17 @@
+## 2026-12-02b: two independent tracks — USB internet now, Wi-Fi binary from CI
+
+**USB internet (no kernel change, no Wi-Fi dependency):**
+1. Boot the current `gpu-k6a` kernel with `sweetusb=2` in `EXTRA` (`tools/sweet-gpu-image.sh K T "sweetusb=2"`), on the host run `bash tools/sweet-usbnet.sh logs/live-NAME.txt`; verify `SWEET USB: ue0 192.168.7.2/24 up` and that the UDP-5140 log arrives.
+2. Root image: add the artifact's `netsvc` (`50211bc5…`/`005e61f8…` hashes in `wifi-build.json`) as `/private/var/local/bin/netsvc` 0755 root:wheel (needs the entitlements already in the binary: `SCDynamicStore-write-access` + `platform-application`).
+3. On the phone run `netsvc up` (defaults `ue0 192.168.7.2 255.255.255.0 192.168.7.1 1.1.1.1 8.8.8.8`), then `netsvc show`, `scutil --dns`, `route -n get default`, `ping 1.1.1.1`.
+4. Host: `sudo tools/sweet-linux-share.sh` (nft `ip sweet_share` masquerade/forward, `ip_forward=1`, DOCKER-USER accepts; untested here). `... off` to revert.
+5. If configd still believes only `lo0`, the next thing to read is `SWEET NET:` around the `0081` link event and whether the kernel publishes a real IONetworkInterface for `ue0`.
+
+**Wi-Fi (no local toolchain, so use the prebuilt binary):**
+1. `gh api repos/DC28088/ios-sweet/actions/artifacts/14880861130/zip > /tmp/wifi-0239.zip` (or a newer `sweet-wifi-0239-ios16` id) — `wland` sha256 `50211bc5…`, `netsvc` sha256 `005e61f8…`; verify against the bundled `SHA256SUMS`/`wifi-build.json`. Do not build: no clang/lld/ldid/SDK here.
+2. Then the root rebuild and the unchanged rungs from the section below (firmware `/var/local/fw/modem`, launchd `org.ios-sweet.wland`, `wland-boot`/`netprefs` fixes, `sweetpmem=1 sweetsmmuwlan=2` -> `=1` -> `+sweetwifid=1`).
+3. Do not try to replace `wland` with hakios-ref (Linux WCN6750/`ath11k`) or a fresh rewrite; only the binary + the 12 public patches are proven together.
+
 ## 2026-12-02: Wi-Fi WCN3990 — next concrete step (host reasoning done, no device)
 
 Facts now recorded in `docs/agent-progress/2026-12-01-wifi-wcn3990-state.md` (2026-12-02 section) and `NOTES.md`:
@@ -9,7 +23,7 @@ Facts now recorded in `docs/agent-progress/2026-12-01-wifi-wcn3990-state.md` (20
 
 Next steps, in order (all need the user: `wland` binary, firmware, destructive `userdata` reflash):
 
-1. Get the DC28088 `phone/wifi` `/var/local/bin/wland` (patch 0002 applied; sha256 `951a05a2…`) and the firmware from `/media/rukozhop/data1/ios-sweet-data/modem_fw/`.
+1. Use the **published binary** instead of hunting a local copy: `gh api repos/DC28088/ios-sweet/actions/artifacts/14880861130/zip > /tmp/wifi-0239.zip` gives `wland` sha256 `50211bc5…` + `netsvc` sha256 `005e61f8…` + `wifi-build.json` (donor `f09fdb5`, 12 patches). The older `/var/local/bin/wland` sha256 `951a05a2…` is superseded by this one; both need patch 0002's kernel side. Firmware from `/media/rukozhop/data1/ios-sweet-data/modem_fw/`.
 2. New root image: mount `ios16-root.img` rw, add `/private/var/local/bin/wland` 0755, `/private/var/local/fw/modem/{wlanmdsp.mbn,bdwlan.b00,modem.*,*.jsn,modem_pr/}`, rmtfs images, and the `org.ios-sweet.wland` job in `/System/Library/xpc/launchd.plist`; run `tools/sweet-root-fixes.py --only wland-boot,netprefs`.
 3. `SWEET_WLAN=1 tools/sweet-gpu-image.sh ...` (ADT `--wlan`) + Rung 1 args, `fastboot boot` (RAM, non-destructive), check `SWEET PMEM`, `SWEET SMMU: BCM votes SN15=0 CN0=0`, `SWEET FPS` alive.
 4. Same image with `sweetsmmuwlan=1`, check `WLAN 0x240/0x1 -> CB4 via SMR6 ... ok`.
