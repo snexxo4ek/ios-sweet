@@ -1,3 +1,21 @@
+## 2026-12-02: Wi-Fi WCN3990 — next concrete step (host reasoning done, no device)
+
+Facts now recorded in `docs/agent-progress/2026-12-01-wifi-wcn3990-state.md` (2026-12-02 section) and `NOTES.md`:
+
+- `sweet_k6a` has **no `qcom,wcn3990-wifi`**; the node is `qcom,icnss@18800000`. Nothing in the DTS names a BDF.
+- The only proven file is `bdwlan.b00` (copy of the 19152 B `bdwlan.bin`). `bd_k6agl.bin`/`bd_k6ain.bin` (26328 B) are unnamed by DTS/kernel — guess fallback only.
+- Rung 1 `sweetpmem=1 sweetsmmuwlan=2`; Rung 2 `sweetpmem=1 sweetsmmuwlan=1` (**not** `=2` + `=1`); radio rung adds `sweetwifid=1` + `SWEET_WLAN=1`.
+- Current `ios16-root.img` has no `/private/var/local` and no `org.ios-sweet.wland` job: binary + launchd job + firmware must be added to a new image.
+
+Next steps, in order (all need the user: `wland` binary, firmware, destructive `userdata` reflash):
+
+1. Get the DC28088 `phone/wifi` `/var/local/bin/wland` (patch 0002 applied; sha256 `951a05a2…`) and the firmware from `/media/rukozhop/data1/ios-sweet-data/modem_fw/`.
+2. New root image: mount `ios16-root.img` rw, add `/private/var/local/bin/wland` 0755, `/private/var/local/fw/modem/{wlanmdsp.mbn,bdwlan.b00,modem.*,*.jsn,modem_pr/}`, rmtfs images, and the `org.ios-sweet.wland` job in `/System/Library/xpc/launchd.plist`; run `tools/sweet-root-fixes.py --only wland-boot,netprefs`.
+3. `SWEET_WLAN=1 tools/sweet-gpu-image.sh ...` (ADT `--wlan`) + Rung 1 args, `fastboot boot` (RAM, non-destructive), check `SWEET PMEM`, `SWEET SMMU: BCM votes SN15=0 CN0=0`, `SWEET FPS` alive.
+4. Same image with `sweetsmmuwlan=1`, check `WLAN 0x240/0x1 -> CB4 via SMR6 ... ok`.
+5. Add `sweetwifid=1`, then expect `/dev/wlan`, `en0`, `exec wland`, `tftp: ... wlanmdsp.mbn rsize=3812144`, `wlfw: chip 0x140 family 0x4002 board 0`, `board data sent (... bdwlan.b00, 19152 bytes)`, `radio: *** WMI READY`, `flame wlan: the radio is up`, and **no** `net: WLFW bring-up failed`.
+6. Only then the destructive `userdata` reflash (snapshot first, explicit confirmation; keep boot/recovery/modem/persist/fsg/fsc/dtbo/vbmeta/GPT).
+
 ## 2026-12-01 (gpu-k6b): XR fallback landed as metal 0025 + kernel 0087 + CA prefs (NOT device-verified)
 
 - New patch `userland/metal/0025-wide-color-xr-fallback.patch` (next after 0024; full 0001-0025 replay passes on donor `a79ff07`):
