@@ -1,4 +1,21 @@
-## 2026-12-03c: USB now dies at `DEPSTARTCFG`; fix that first, then read `wland.log`
+## 2026-12-03d: 0073/0074 patched (build + boot), and `wland_internal.txt` is the wrong file
+
+`logs/wland_internal.txt` is **not** a wland log: 80 lines of `strings` from a SIM/carrier-setup Mach-O (`Failed to load BuddyML: %@`, `RemoteUIController` selectors, two CSS rules with base64 PNGs, `_CTCellularDataPlanActivationFailed`), with 0 matches for `wland|wlfw|tftp|rmtfs|radio|modem|boot:|qmi|glink|smem`. Do not diagnose Wi-Fi from it. Details `NOTES.md` 2026-12-03d.
+
+**USB: patches ready, needs a CI build + boot.**
+1. `0073`: `ud_epcmd()` budget is now 1000 x `delay(10)` (10 ms); the five ep0 commands are `ud_ep0_setup()`, which prints `GCTL`/`DEPCMD(0)`/`DSTS` on failure; the first failure triggers `ud_core_reset()` (`GCTL.CoreSoftReset` bit 11, 100 ms, `GCTL`/`GUSB2PHYCFG`/`GUSB3PIPECTL` saved and restored), `ud_dev_init()`, then **one retry of all five commands**. `0074`: the QSCRATCH VBUS override now runs before the ep0 block. `0075` unchanged.
+2. `python3 tools/check-patch.py` -> ok (already run); push the branch to trigger `.github/workflows/xnu.yml` and read the `sweet_usb.c` errors — nothing was compiled on this host.
+3. Boot with `sweetpmem=1 sweetsmmuwlan=1 sweetwifid=1 sweetusb=2` and grep: `ep0 setup failed` must be absent, or followed by `ep0 setup retry after core reset` and then `running (DSTS ...)`, `connected, speed`, `configured (`, `ECM endpoints configured`, growing `ue0 rx`. If it still fails, the new line gives `GCTL`/`DEPCMD(0)`/`DSTS`: `DSTS` bit 0 = still halted, `DEPCMD(0)` bit 10 = command still active.
+4. Host side: `dmesg -w` / `lsusb` during the boot, to see whether a stale `fastboot` device is still there.
+
+**Wi-Fi: no code change; get the real log.**
+1. Mount the userdata image read-only on the host and read `/private/var/local/wland.log` (+ `.prev`), or reinstall with `--console`. That is the only file that names the line (`boot: no ready from the modem` vs `rmtfs:` vs `tftp:` vs `wlfw:`).
+2. Before changing wland: supply the four rmtfs EFS images (`/var/local/fw/rmtfs/{modemst1,modemst2,fsg,fsc}.img`; the install used `--skip-rmtfs`) and re-run `tools/install-wifi-usbnet.sh`, which rebuilds `ios16-wifi.simg` (reflashing `userdata` needs the user's explicit confirmation).
+3. Success markers, in order: `boot: modem ready` -> `tftp: ... wlanmdsp.mbn rsize=3812144` -> `wlfw: chip 0x140 family 0x4002 board 0` -> `board data sent (... bdwlan.b00, 19152 bytes)` -> `flame wlan: the radio is up` -> `net: en0 attached` -> `apple80211` scan/join.
+
+**Touch: nothing to do** (verified on the 12-03 boot).
+
+## 2026-12-03c (superseded by 2026-12-03d): USB now dies at `SETEPCONFIG`; fix that first, then read `wland.log`
 
 Boot of `6406e1d` (`logs/boot_wifi_usb.txt`, 9,126 lines; `logs/net_diag_2.txt`): touch fix **verified**, Wi-Fi unchanged, USB regressed to an earlier failure. Details `NOTES.md` 2026-12-03c.
 
