@@ -218,7 +218,7 @@
  	} else {
  		ok = false;
  	}
-@@ -371,6 +482,183 @@
+@@ -371,6 +482,214 @@
  	}
  }
  
@@ -399,19 +399,65 @@
 +	printf("SWEET USB: ue0 192.168.7.2/24 %s (err %d)\n", err ? "NOT configured" : "up", err);
 +}
 +
++/*
++ * USB reset: the host abandons the old configuration and re-enumerates, so
++ * every non-control endpoint and its TRBs are gone.  Clear ud.configured or
++ * the next SET_CONFIGURATION takes the early return at the top of
++ * ud_configure() and the bulk pair stays dead (seen in the 2026-12-03 boot as
++ * one "ECM endpoints configured" against four "configured (1)", a failed
++ * STARTTRANSFER on ep5, and RX frozen at 164 frames).  The endpoints are set
++ * up and armed again by that SET_CONFIGURATION -> ud_configure() ->
++ * ud_rx_arm(); queued frames belong to the dead session and are dropped.
++ */
++static void
++ud_bus_reset(void)
++{
++	bool was = ud.configured;
++	unsigned dropped = 0;
++
++	lck_mtx_lock(ud.lock);
++	ud.configured = false;
++	ud.data_alt = 0;
++	while (ud.txq_count > 0) {
++		mbuf_freem(ud.txq[ud.txq_head]);
++		ud.txq_head = (ud.txq_head + 1) % UD_TXQ;
++		ud.txq_count--;
++		dropped++;
++	}
++	ud.tx_busy = false;
++	lck_mtx_unlock(ud.lock);
++	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
++	printf("SWEET USB: reset: was configured %d, dropped %u tx frames\n", was, dropped);
++}
++
  static void
  ud_event(uint32_t ev)
  {
-@@ -395,6 +683,18 @@
+@@ -382,5 +701,6 @@
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
++			ud_bus_reset();
+ 			printf("SWEET USB: bus reset\n");
+ 		} else if (type == 2) { /* connect done */
+@@ -395,6 +715,26 @@
  	unsigned ep = (ev >> 1) & 0x1f;
  	unsigned type = (ev >> 6) & 0xf;
  	unsigned status = (ev >> 12) & 0xf;
 +
 +	if (ep == EP_RX && type == 1) {
++		if (status != 0 && status != 13) {  /* not OK / short packet */
++			printf("SWEET USB: rx xfer status %u, re-arming\n", status);
++			ud_rx_arm();
++			return;
++		}
 +		ud_rx_done();
 +		return;
 +	}
 +	if (ep == EP_TX && type == 1) {
++		if (status != 0 && status != 13) {
++			printf("SWEET USB: tx xfer status %u, frame dropped\n", status);
++		}
 +		lck_mtx_lock(ud.lock);
 +		ud.tx_busy = false;
 +		ud_tx_kick_locked();
@@ -421,7 +467,7 @@
  	if (ep > 1) {
  		return;
  	}
-@@ -433,6 +733,7 @@
+@@ -433,6 +773,7 @@
  static void
  ud_thread(void *arg __unused, wait_result_t wr __unused)
  {
@@ -429,7 +475,7 @@
  	for (;;) {
  		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
  		if (count) {
-@@ -440,13 +741,16 @@
+@@ -440,13 +781,16 @@
  			for (uint32_t done = 0; done < count; done += 4) {
  				uint32_t ev = *(volatile uint32_t *)(ud.dma + UD_EVT + ud.evt_pos);
  				ud.evt_pos = (ud.evt_pos + 4) % UD_EVT_SIZE;
@@ -447,7 +493,7 @@
  		ud_sleep_ms(1);
  	}
  }
-@@ -467,6 +771,7 @@
+@@ -467,6 +811,7 @@
  		return;
  	}
  	ud.dma_pa = ptoa_64(pn);

@@ -5,10 +5,10 @@
   */
  #define SWEET_TOUCH_FINGERS 10
 +/*
-+ * Contacts that start this close to a panel edge (pixels, ~3 mm) carry
-+ * kIOHIDDigitizerEventFromEdgeTip for their whole life, as Apple's touch
-+ * firmware reports them. UIKit derives UITouch's edge type from that bit
-+ * (_UIEventHIDTouchEdgeTypeForHIDEvent); without it there is no home or
++ * Contacts that start this close to a presented-frame edge (pixels, ~3 mm)
++ * carry kIOHIDDigitizerEventFromEdgeTip for their whole life, as Apple's
++ * touch firmware reports them. UIKit derives UITouch's edge type from that
++ * bit (_UIEventHIDTouchEdgeTypeForHIDEvent); without it there is no home or
 + * app-switcher gesture.
 + */
 +#define SWEET_TOUCH_EDGE_PX 48
@@ -23,13 +23,21 @@
  	IOFixed fX[SWEET_TOUCH_FINGERS];
  	IOFixed fY[SWEET_TOUCH_FINGERS];
  };
-@@ -462,6 +471,14 @@
+@@ -462,6 +471,22 @@
  		IOLockUnlock(fLock);
  		return;
  	}
 +	if (!was && down) {
-+		/* Edge test in presented frames: panel + fOff -> fLogicalW/H. */
-+		int lx = x + fOffX, ly = y + fOffY;
++		/*
++		 * Edge test in presented frames, not in panel pixels: a scaled
++		 * canvas is 750x1624 inside the 1080x2400 panel (0129), so map
++		 * x,y exactly the way the event coordinates are mapped below.
++		 * Comparing raw panel x with fLogicalW put the edge band at
++		 * x=701 and y=1575, i.e. the whole right and bottom third of
++		 * the screen carried kIOHIDDigitizerEventFromEdgeTip.
++		 */
++		int lx = fScale ? 15 + x * 720 / 1080 : x + fOffX;
++		int ly = fScale ? 12 + y * 1600 / 2400 : y + fOffY;
 +		fEdge[finger] = lx < SWEET_TOUCH_EDGE_PX || lx > fLogicalW - 1 - SWEET_TOUCH_EDGE_PX ||
 +		    ly < SWEET_TOUCH_EDGE_PX || ly > fLogicalH - 1 - SWEET_TOUCH_EDGE_PX;
 +	} else if (!down) {
@@ -38,7 +46,7 @@
  
  	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
  	if (!collection) {
-@@ -483,7 +496,7 @@
+@@ -483,7 +508,7 @@
  		if (!child) {
  			continue;
  		}
@@ -47,7 +55,7 @@
  		if (i == finger) {
  			if (was != down) {
  				mask |= kIOHIDDigitizerEventTouch | kIOHIDDigitizerEventRange;
-@@ -518,7 +531,8 @@
+@@ -518,7 +545,8 @@
  	IOLockUnlock(fLock);
  
  	if (was != down) {
@@ -57,7 +65,7 @@
  	}
  	dispatchEvent(collection);
  	collection->release();
-@@ -505,8 +505,10 @@
+@@ -505,8 +530,10 @@
  	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
  		return;
  	}

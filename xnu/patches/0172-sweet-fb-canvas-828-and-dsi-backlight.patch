@@ -536,3 +536,21 @@ index 7c4da20..952e8fe 100644
  	    : (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
  	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
  	if (was == down && !moved) {
+@@ -509,14 +521,15 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	IOLockUnlock(fLock);
+ 	return;
+ 	}
+ 	if (!was && down) {
+ 		/*
+ 		 * Edge test in presented frames, not in panel pixels: a scaled
+ 		 * canvas is 750x1624 inside the 1080x2400 panel (0129), so map
+ 		 * x,y exactly the way the event coordinates are mapped below.
+ 		 * Comparing raw panel x with fLogicalW put the edge band at
+ 		 * x=701 and y=1575, i.e. the whole right and bottom third of
+ 		 * the screen carried kIOHIDDigitizerEventFromEdgeTip.
+ 		 */
+-		int lx = fScale ? 15 + x * 720 / 1080 : x + fOffX;
+-		int ly = fScale ? 12 + y * 1600 / 2400 : y + fOffY;
++		/* 0172: the 828x1792 crop is 11,0 806x1792, same inverse as nx/ny. */
++		int lx = fScale828 ? 11 + x * 806 / 1080 : fScale ? 15 + x * 720 / 1080 : x + fOffX;
++		int ly = fScale828 ? y * 1792 / 2400 : fScale ? 12 + y * 1600 / 2400 : y + fOffY;

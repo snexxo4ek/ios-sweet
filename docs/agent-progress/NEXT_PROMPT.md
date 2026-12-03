@@ -1,3 +1,14 @@
+## 2026-12-03b: the two patch fixes are in — build, then boot
+
+Both defects from the 2026-12-03 log are patched (details `NOTES.md` 2026-12-03b):
+- `0071-sweet-touch-edge.patch`: edge flag now computed in presented frames (`15+x*720/1080`, `12+y*1600/2400` for `fScale`), so only the real 48-px screen border is an edge. `0172` got the matching 828x1792 inverse.
+- `0075-sweet-usb-ecm.patch`: new `ud_bus_reset()` clears `ud.configured`/`ud.data_alt`, drains the TX queue, clears `ud.tx_busy` and the RX/TX/INT `DALEPENA` bits; the next `SET_CONFIGURATION` re-runs `ud_configure()`+`ud_rx_arm()`. TRB status is checked in `ud_event()` (0/13 = OK/short packet).
+
+1. Run `python3 tools/check-patch.py xnu/patches/0071-sweet-touch-edge.patch xnu/patches/0075-sweet-usb-ecm.patch xnu/patches/0172-sweet-fb-canvas-828-and-dsi-backlight.patch` (expect `ok`, exit 0) and push the branch to trigger `.github/workflows/xnu.yml`; read the build log for `SweetHID.cpp`/`sweet_usb.c` errors (the 0071 edge block now uses `fScale`, declared by 0129 — the final tree is what compiles).
+2. Flash the new kernel + the same `ios16-wifi.simg`, boot with `sweetpmem=1 sweetsmmuwlan=1 sweetwifid=1 sweetusb=2`, and grep the log: expect `SWEET USB: reset: was configured 1, dropped N tx frames` at each re-enumeration, `ECM endpoints configured` once per reset, no `ep5 cmd 0x6 status 1`, and `ue0 rx` growing again. Touch: `SWEET HID: ... edge` should almost disappear (~15 % of contacts, only real border starts).
+3. USB still needs host NAT for internet (`sudo tools/sweet-linux-share.sh`) after ARP works; run `dmesg -w` on the host during a ping to catch the reset cause if the bulk pair still drops.
+4. Wi-Fi is unchanged by this commit: read `/private/var/local/wland.log` (or reinstall with `--console`) and supply the four rmtfs EFS images before changing wland.
+
 ## 2026-12-03: real boot of `ios16-wifi.simg` — what to read next (log answered 3 questions)
 
 Boot: `ios16-wifi.simg` flashed to `userdata`, `sweetpmem=1 sweetsmmuwlan=1 sweetwifid=1 sweetusb=2`. Logs: `logs/boot_wifi_usb.txt` (11,267 lines), `logs/boot_head.txt`, `logs/net_diag.txt`. Full analysis: `NOTES.md` 2026-12-03.
