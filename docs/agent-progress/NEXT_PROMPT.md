@@ -1,3 +1,22 @@
+## 2026-12-03: real boot of `ios16-wifi.simg` — what to read next (log answered 3 questions)
+
+Boot: `ios16-wifi.simg` flashed to `userdata`, `sweetpmem=1 sweetsmmuwlan=1 sweetwifid=1 sweetusb=2`. Logs: `logs/boot_wifi_usb.txt` (11,267 lines), `logs/boot_head.txt`, `logs/net_diag.txt`. Full analysis: `NOTES.md` 2026-12-03.
+
+**USB — configuration is done, data is not.** `ue0 192.168.7.2/24 up (err 0)`, `netsvc` ran, configd added `192.168.7.0/24` + default via `192.168.7.1`. But RX stops at 164 frames, TX at 183, the host re-enumerates three times, and after a reset the driver never reprograms/re-arms (only one `ECM endpoints configured` vs four `configured (1)`; `ud.configured` is never cleared) and the notify End Transfer fails (`ep5 cmd 0x6 status 1`).
+1. Add a TRB-status print in `ud_rx_done`/`ud_event`, and on bus reset clear `ud.configured`, `ud.tx_busy`, the tx queue and call `ud_configure()`+`ud_rx_arm()`; kernel rebuild + `fastboot boot`.
+2. On the Linux host run `dmesg -w` while pinging: the `usb ... reset` reason (descriptor read error / babble / overrun) is only on the host side.
+3. Only after ARP resolves: `sudo tools/sweet-linux-share.sh` for NAT. Do not touch `netsvc` — it already published.
+
+**Wi-Fi — read `/var/local/wland.log` before changing anything.** Kernel reached `/dev/pmem`, BCM votes, stream armed, SMR6 mapping and `/dev/wlan`; wland ran and its `/dev/pmem` traffic is visible (four rails + rfclka2 + cx/mss -> 0, 2x `alloc 16384`, PAS `42000201`/`42000205` -> 0). After that the radio never announces itself (0 `flame wlan: the radio is up`, 0 `net:`, 0 `apple80211:` in 15 min). wland's stdout is **not** captured (proof: its first line `wland auto: boot ...` is missing), so the missing markers prove nothing about the BDF.
+1. Pull `/private/var/local/wland.log` from the phone's (post-boot) root — mount the userdata image read-only on the host — or re-run the installer with `--console` so the job writes stdout to `/dev/console`, then boot again.
+2. `rmtfs_fw/` was absent, so the install used `--skip-rmtfs`: `/var/local/fw/rmtfs/{modemst1,modemst2,fsg,fsc}.img` are missing and wland itself serves them to the modem. With the EFS images present, re-run `sudo tools/install-wifi-usbnet.sh` and expect `wland.log` to move past `boot: ...`/`qmp:`/`glink:` to `tftp: read .../wlanmdsp.mbn`.
+3. Do not conclude anything from the absence of `net: WLFW bring-up failed` (wland stdout).
+
+**Touch — the edge flag is wrong by a factor of 750/1080.** `0071` compares raw panel x/y (0..1079/0..2399) with `fLogicalW/H=750x1624` and `fOffX=fOffY=0`, so `x<48 || x>701 || y<48 || y>1575` is "edge" (252/252 events match; right third + bottom third).
+1. Disable now: `UInt32 mask = 0;` in `SweetHIDTouch::touch` (drop the `fEdge` mask) — no edge-tip events, no edge acceleration; trade-off: the real bottom-edge home swipe loses its hint.
+2. Correct instead: `lx = fScale ? 15 + x*720/1080 : x + fOffX`, `ly = fScale ? 12 + y*1600/2400 : y + fOffY`, then the 48 px threshold.
+3. Zero-code A/B: boot the native 1125x2436 ADT (`mkadt.py` default) instead of 750x1624; `fOffX/fOffY=22/18` and the raw/logical gap becomes ~26 px.
+
 ## 2026-12-02b: two independent tracks — USB internet now, Wi-Fi binary from CI
 
 **USB internet (no kernel change, no Wi-Fi dependency):**
