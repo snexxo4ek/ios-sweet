@@ -1,3 +1,19 @@
+## 2026-12-03c: USB now dies at `DEPSTARTCFG`; fix that first, then read `wland.log`
+
+Boot of `6406e1d` (`logs/boot_wifi_usb.txt`, 9,126 lines; `logs/net_diag_2.txt`): touch fix **verified**, Wi-Fi unchanged, USB regressed to an earlier failure. Details `NOTES.md` 2026-12-03c.
+
+**USB (do this first).** The probe prints `SWEET USB: ep0 cmd 0x1 timeout` (`:185`) and `endpoint 0 setup failed` (`:186`), then returns from 0073's endpoint block, so `DALEPENA`, `ud_start_setup()`, 0074's VBUS override, `DCTL.RunStop` and the event thread never run; that is why 0075's `reset:` line is absent and why the host sees nothing (`sweet-usbnet.sh:17` waits forever). The probe code is byte-identical to the 12-02 boot that enumerated (only 0075 changed, post-configure), so treat this as a command/PHY state or timeout-budget problem, not a patch regression.
+1. In `0073` (`ud_epcmd`): the poll budget is 1000 x `delay(1)`; the soft-reset loop uses `delay(1000)` per ms, so the ep0 budget is ~1 ms if `delay` is µs. Raise it (e.g. `delay(10)` x 1000) and print `GCTL`/`DEPCMD(0)`/`DSTS` when it expires.
+2. On a `DEPSTARTCFG` timeout, do a `GCTL.CoreSoftReset` (bit 11) + wait and retry the endpoint block **once**, instead of returning.
+3. Move 0074's QSCRATCH VBUS override (`HS_PHY_CTRL |= UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL`, `SS_PHY_CTRL |= LANE0_PWR_PRESENT`) **before** the ep0 commands, so a retry can actually connect.
+4. `python3 tools/check-patch.py` on 0073/0074/0075, CI build, boot with `sweetpmem=1 sweetsmmuwlan=1 sweetwifid=1 sweetusb=2`, then grep: `ep0 cmd` must be gone, `running (DSTS ...)` present, `connected, speed 0` present, and on each re-enumeration `SWEET USB: reset: was configured 1, dropped N tx frames` + `ECM endpoints configured` + growing `ue0 rx`. On the host run `lsusb`/`dmesg -w` during the boot to see whether a stale `fastboot` device is still there.
+
+**Wi-Fi (read-only step, no code).** Same stop as 2026-12-02: last kernel-visible `smc 42000205 resumed 129 times -> 0` (`:1025`, PAS auth_and_reset) + `alloc 16384` (`:1027`), then 0 `flame wlan:`/`net: `/`en0`/`apple80211` for ~25 min. `flame wlan: the radio is up` exists only on wland's `FW_HELLO` write to `/dev/wlan` (0147:651), so the stop is between PAS and the firmware download. Pull `/private/var/local/wland.log` (mount the userdata image read-only on the host) or reinstall with `--console`; supply the four rmtfs EFS images (`--skip-rmtfs` was used) before changing wland.
+
+**Touch: no action.** 293 down / 293 up, 44 edge (15.0 %), 0 mismatches with the new rule (old rule: 218 = 74.4 %); sides bottom 30 / right 9 / left 3 / top 2, all real border starts, `edge` never on `up`. The 828 branch was not exercised (ADT 750x1624). UI behaviour is not in the log (0 `|SpringBoard|` lines).
+
+**Log bookkeeping:** this capture replaced the 11,267-line `boot_wifi_usb.txt`; the 2026-12-03 entry's `boot_wifi_usb:NNNN` references no longer resolve in the file. `net_diag.txt` is the 12-02 boot and is the reference for "USB that enumerated".
+
 ## 2026-12-03b: the two patch fixes are in — build, then boot
 
 Both defects from the 2026-12-03 log are patched (details `NOTES.md` 2026-12-03b):
