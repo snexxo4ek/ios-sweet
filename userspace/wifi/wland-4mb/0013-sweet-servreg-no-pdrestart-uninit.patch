@@ -1,0 +1,22 @@
+diff --git a/phone/wifi/servreg.c b/phone/wifi/servreg.c
+--- a/phone/wifi/servreg.c
++++ b/phone/wifi/servreg.c
+@@ -105,6 +105,18 @@
+ 			return;
+ 		if (wlfw_seen || getenv("WLAND_NO_PDRESTART"))
+ 			return;
++		/* 0013: don't restart a WLAN PD that is still starting. On sweet_k6a
++		 * (SM7150 + our iOS-16 modem image) `msm/modem/wlan_pd` answers
++		 * `state 0x7fffffff (uninit)`, is still loading wlanmdsp.mbn, and
++		 * `RESTART_PD` aborts the modem (smp2p state 7 ERR-FATAL). Only ask
++		 * for a restart when the PD is down/absent, never while it is uninit;
++		 * keep listening for STATE_UPDATED. WLAND_NO_PDRESTART=1 (or
++		 * /var/local/servreg.off) still wins. */
++		if (have && st == STATE_UNINIT) {
++			printf("[%6llu] servreg: WLAN PD %s uninit, not restarting \"%s\"\n",
++			       (unsigned long long)link_ms(), state_name(st), wlan_pd);
++			return;
++		}
+ 		struct qmi_buf q;
+ 		qmi_start(&q, QMI_REQUEST, 2, SERVREG_RESTART_PD);
+ 		qmi_tlv(&q, 0x01, wlan_pd, (uint16_t)strlen(wlan_pd));
