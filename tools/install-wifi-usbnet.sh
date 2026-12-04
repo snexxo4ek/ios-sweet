@@ -14,7 +14,8 @@
 # Defaults (override with the environment):
 #   ROOT_IMG  /media/rukozhop/data1/ios-sweet-data/ios16-root.img
 #   OUT_SIMG  /media/rukozhop/data1/ios-sweet-data/ios16-wifi.simg
-#   WIFI_SRC  /tmp/wifi-0239                     (wland, netsvc, SHA256SUMS)
+#   WIFI_SRC  /tmp/wifi-0239                     (wland, netsvc, SHA256SUMS[,
+#                                                 wifi-build.json])
 #   MODEM_FW  /media/rukozhop/data1/ios-sweet-data/modem_fw
 #   RMTFS_FW  /media/rukozhop/data1/ios-sweet-data/rmtfs_fw
 #   MNT       /mnt/iosroot
@@ -47,7 +48,7 @@ CONSOLE=0
 ACCEPT_REBUILT=0
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
-usage() { sed -n '2,34p' "$0"; }
+usage() { sed -n '2,35p' "$0"; }
 say()   { printf '* %s\n' "$*"; }
 warn()  { printf 'warning: %s\n' "$*" >&2; }
 die()   { printf 'error: %s\n' "$*" >&2; exit 1; }
