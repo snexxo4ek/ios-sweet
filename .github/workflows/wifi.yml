@@ -1,0 +1,142 @@
+name: wifi
+
+# Rebuild the wland Wi-Fi/cell boot daemon with a 4 MiB rmtfs staging buffer.
+#
+# `logs/wland.log` (2026-12-03, both runs) ends with the modem asking rmtfs for
+# 3 MiB (`rmtfs: alloc 3145728 bytes for 1 -> e1001000`) and aborting 100-558 ms
+# later (`smp2p: modem state 7 ERR-FATAL`).  The pinned donor answers every
+# ALLOC_BUFF larger than its `BUF_SIZE 0x200000` with a QMI error, so this
+# workflow applies the same donor + `userspace/wifi/wland-0239` stack as the
+# published artifact, raises BUF_SIZE to 0x400000, and builds/signs a new
+# `wland` (plus the unchanged `netsvc`) into the `wland-4mb` artifact.
+#
+# The donor and the patches live outside this repo and are both pinned: the
+# donor by commit, the 12 patches by sha256 in tools/wifi-fetch-patches.py.
+# Manual: gh workflow run wifi.yml
+#
+# workflow_dispatch only lists this workflow once the file is on the default
+# branch (main), so it must be merged there to be runnable from the UI.
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: runner label (macos-15 arm64 queues for hours under capacity limits)
+        default: macos-15-intel
+        type: string
+
+env:
+  DONOR_REPO: https://github.com/Yofuness/ios-sunfish.git
+  DONOR_COMMIT: f09fdb58a2c074d131072947b247240532b7d97d
+  # tools/wifi-fetch-patches.py verifies the patches before writing them here.
+  WIFI_PATCHES: ${{ github.workspace }}/wifi-0239
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+
+jobs:
+  wland-4mb:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sw_vers
+          XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | head -1)
+          if [ -n "$XC" ]; then
+            echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+            sudo xcode-select -s "$XC"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --find clang
+
+      - name: Fetch the pinned donor sources
+        run: |
+          git init -q donor
+          git -C donor remote add origin "$DONOR_REPO"
+          git -C donor fetch -q --depth 1 origin "$DONOR_COMMIT"
+          git -C donor checkout -q FETCH_HEAD
+          test "$(git -C donor rev-parse HEAD)" = "$DONOR_COMMIT"
+          git -C donor log --oneline -1
+
+      - name: Fetch and verify the wland-0239 patches
+        run: |
+          python3 tools/wifi-fetch-patches.py --dest "$WIFI_PATCHES"
+
+      - name: Apply the patch stack
+        run: |
+          for p in "$WIFI_PATCHES"/*.patch; do
+            git -C donor apply --verbose "$p"
+          done
+          # The patches add three translation units; the build below names them.
+          test -f donor/phone/wifi/cell.c
+          test -f donor/phone/wifi/servreg.c
+          test -f donor/phone/wifi/diag.c
+
+      - name: Raise rmtfs BUF_SIZE to 4 MiB and check the carve-out
+        run: |
+          python3 tools/wifi-bufsize-step.py --src donor/phone/wifi/rmtfs.c
+          # 0xE1001000..0xE1401000, 4 KiB guard at each end; the modem's 3 MiB
+          # ALLOC_BUFF fits with 1 MiB spare.  The helper refuses an unverified
+          # end, a non-4KiB size, or a request that would still be rejected.
+          grep -n 'BUF_SIZE' donor/phone/wifi/rmtfs.c
+          git -C donor diff --stat
+          git -C donor diff -- phone/wifi/rmtfs.c | tee rmtfs-4mb.diff
+
+      - name: Build wland and netsvc for iOS 16 arm64
+        run: |
+          set -euo pipefail
+          out=$GITHUB_WORKSPACE/userspace/out/wland-4mb
+          mkdir -p "$out"
+          cd donor/phone/wifi
+          xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wall -Wextra -Wno-unused-parameter \
+            -o "$out/wland" wland.c smem.c pmem.c glink.c link.c qmi.c rmtfs.c pdmapper.c \
+            tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c cell.c servreg.c diag.c
+          cd ../tools
+          xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -fobjc-arc -framework Foundation \
+            -framework SystemConfiguration -o "$out/netsvc" netsvc.m
+          cd "$GITHUB_WORKSPACE"
+          # The pinned donor carries an ad-hoc signature; keep it that way.
+          codesign --force --sign - --pagesize 4096 "$out/wland"
+          codesign --force --sign - --pagesize 4096 --entitlements donor/phone/tools/netsvc-ents.plist "$out/netsvc"
+          codesign --verify --strict "$out/wland"
+          codesign --verify --strict "$out/netsvc"
+          file "$out/wland" "$out/netsvc"
+
+      - name: Write SHA256SUMS and wifi-build.json
+        run: |
+          set -euo pipefail
+          out=$GITHUB_WORKSPACE/userspace/out/wland-4mb
+          ( cd "$out" && shasum -a 256 wland netsvc > SHA256SUMS )
+          python3 - "$out" "$WIFI_PATCHES" <<'PY'
+          import hashlib, json, pathlib, re, sys
+          out = pathlib.Path(sys.argv[1])
+          patches = pathlib.Path(sys.argv[2])
+          rmtfs = pathlib.Path('donor/phone/wifi/rmtfs.c').read_text()
+          m = re.search(r'^#define BUF_SIZE\s+(0x[0-9a-fA-F]+)u', rmtfs, re.M)
+          assert m, 'no BUF_SIZE in rmtfs.c'
+          buf = int(m.group(1), 0)
+          assert buf == 0x400000, f'BUF_SIZE is {buf:#x}, expected 0x400000'
+          files = {n: hashlib.sha256((out / n).read_bytes()).hexdigest() for n in ('wland', 'netsvc')}
+          (out / 'wifi-build.json').write_text(json.dumps({
+              'donor': 'Yofuness/ios-sunfish',
+              'donor_commit': 'f09fdb58a2c074d131072947b247240532b7d97d',
+              'variant': 'wland-4mb',
+              'rmtfs_buf_size': hex(buf),
+              'rmtfs_buffer_pa': ['0xE1001000', '0xE1401000'],
+              'patches': {str(p.name): hashlib.sha256(p.read_bytes()).hexdigest()
+                          for p in sorted(patches.glob('*.patch'))},
+              'files': files,
+          }, indent=2) + '\n')
+          print(open(out / 'SHA256SUMS').read(), end='')
+          PY
+          cp "$GITHUB_WORKSPACE/rmtfs-4mb.diff" "$out/rmtfs-4mb.diff"
+          ls -la "$out"
+
+      - uses: actions/upload-artifact@v4
+        name: Upload wland-4mb
+        with:
+          name: wland-4mb
+          path: ${{ github.workspace }}/userspace/out/wland-4mb/
+          if-no-files-found: error
+          retention-days: 90
