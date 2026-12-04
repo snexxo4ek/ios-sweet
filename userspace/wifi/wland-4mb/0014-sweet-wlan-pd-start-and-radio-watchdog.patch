@@ -1,0 +1,118 @@
+diff --git a/phone/wifi/link.c b/phone/wifi/link.c
+index ed30556..cb8a368 100644
+--- a/phone/wifi/link.c
++++ b/phone/wifi/link.c
+@@ -225,11 +225,14 @@ static int rx_one(void)
+ }
+ 
+ /* Sweet (iOS 26): ring the modem's doorbell again for 3 s after each send, at most every 5 ms (glink.c) */
++int wland_quiesce;	/* 0014: set in deep sleep: stop ringing the APCS doorbell */
+ static void link_kick(void)
+ {
+ 	extern uint64_t glink_last_tx;
+ 	extern void glink_kick(void);
+ 	static int ring = -1;
++	if (wland_quiesce)
++		return;
+ 	static uint64_t last_kick;
+ 	static unsigned kicks;
+ 	if (ring < 0) {
+diff --git a/phone/wifi/pdmapper.c b/phone/wifi/pdmapper.c
+index 13b7e51..eb0e9bc 100644
+--- a/phone/wifi/pdmapper.c
++++ b/phone/wifi/pdmapper.c
+@@ -16,6 +16,7 @@
+ 
+ static const struct { const char *service, *domain; uint32_t instance; } db[] = {
+ 	{ "tms/servreg", "msm/modem/root_pd", 180 },
++	{ "tms/pdr_enabled", "msm/modem/root_pd", 180 },	/* 0014: modemr.jsn; was 0 */
+ 	{ "gps/gps_service", "msm/modem/root_pd", 180 },
+ 	{ "kernel/elf_loader", "msm/modem/wlan_pd", 180 },
+ 	{ "tms/servreg", "msm/modem/wlan_pd", 180 },
+@@ -64,7 +65,10 @@ int pdmapper_init(void)
+ void pdmapper_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
+ {
+ 	if (hold_off < 0)
+-		hold_off = getenv("WLAND_PDM_NOHOLD") != NULL;
++		/* 0014: don't hold kernel/elf_loader until service 0x47 (never comes on sweet_k6a -> deadlock;
++		 * modem asks kernel/elf_loader FIRST and never announces 0x47 before wlan_pd). Answer immediately;
++		 * WLAND_PDM_HOLD=1 re-enables 0011's hold, WLAND_PDM_NOHOLD=1 also forces immediate. */
++		hold_off = getenv("WLAND_PDM_NOHOLD") != NULL || !getenv("WLAND_PDM_HOLD");
+ 	struct qmi_msg m;
+ 	if (!hold_off && !svc47_up && !held && n <= sizeof(held_req) && !qmi_parse(d, n, &m) && m.type == QMI_REQUEST &&
+ 	    m.id == GET_DOMAIN_LIST) {
+@@ -109,7 +113,7 @@ static void answer(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
+ 			memcpy(name, p, l < 79 ? l : 79);
+ 		qmi_get_u32(&m, 0x10, &offset);
+ 		/* domain_list[]: u8 count, then { u8 len + name, u32 instance, u8 valid, u32 data } */
+-		uint8_t list[512];
++		uint8_t list[512] = { 0 };
+ 		size_t o = 1;
+ 		uint16_t total = 0;
+ 		for (unsigned i = 0; i < sizeof(db) / sizeof(db[0]); i++) {
+diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
+index 8c44e8f..a160fe0 100644
+--- a/phone/wifi/wland.c
++++ b/phone/wifi/wland.c
+@@ -329,6 +329,7 @@ static void smp2p_ipa_service(void)
+  * (slave-kernel: 0 err-fatal, 1 ready, 2 handover, 3 stop-ack).
+  */
+ static uint32_t modem_state = 0xffffffff;
++static int radio_err_fatal;	/* 0014: modem smp2p ERR-FATAL / WLFW failed */
+ static void smp2p_service(void)
+ {
+ 	uint64_t ip;
+@@ -347,6 +348,8 @@ static void smp2p_service(void)
+ 		printf("[%6llu] smp2p: modem state %x%s%s%s%s\n", (unsigned long long)link_ms(), v, v & 1 ? " ERR-FATAL" : "", v & 2 ? " ready" : "",
+ 		       v & 4 ? " handover" : "", v & 8 ? " stop-ack" : "");
+ 		modem_state = v;
++		if (v & 1)
++			radio_err_fatal = 1;	/* 0014: slave-kernel ERR-FATAL -> deep sleep */
+ 	}
+ 	smp2p_ipa_service();
+ }
+@@ -894,7 +897,23 @@ static int net(unsigned secs)
+ 	read_conf();
+ 	cell_init();
+ 	uint64_t end = link_ms() + (uint64_t)secs * 1000, stats = link_ms() + 30000;
++	/* 0014: battery watchdog. If the Wi-Fi radio is not up within WLAND_RADIO_TIMEOUT_MS
++	 * (default 30000 ms), or the modem is in ERR-FATAL / WLFW bring-up failed, stop all
++	 * polling and doorbell retries and sleep in 60 s steps (sleep(60)); never spin. */
++	const char *to_e = getenv("WLAND_RADIO_TIMEOUT_MS");
++	uint64_t radio_timeout = to_e ? (uint64_t)atoi(to_e) : 30000;
++	uint64_t radio_deadline = link_ms() + radio_timeout;
++	int radio_up = 0;
++	extern int wland_quiesce;
+ 	while (!secs || link_ms() < end) {
++		if (!radio_up && (radio_err_fatal || link_ms() >= radio_deadline)) {
++			printf("[%6llu] 0014: Wi-Fi radio not up within %llu ms%s; deep sleep sleep(60), no doorbells/polling\n",
++			       (unsigned long long)link_ms(), (unsigned long long)radio_timeout,
++			       radio_err_fatal ? " (ERR-FATAL)" : "");
++			wland_quiesce = 1;	/* link_kick stops ringing APCS */
++			for (;;)
++				sleep(60);	/* deep sleep; not respawned by launchd KeepAlive */
++		}
+ 		link_poll(100);
+ 		if (link_ms() > stats) {
+ 			radio_stats();
+@@ -904,12 +923,17 @@ static int net(unsigned secs)
+ 			continue;
+ 		if (wlfw_start()) {
+ 			printf("net: WLFW bring-up failed\n");
++			radio_err_fatal = 1;	/* 0014 */
+ 		} else if (!getenv("WLAND_NO_RADIO")) {
+ 			delay_ms(100);	/* topaz: only after mission mode; before it a CE access hangs the bus */
+-			if (radio_start())
++			if (radio_start()) {
+ 				printf("net: radio start failed\n");
+-			else if (bridge_open() != 0 && conf_ssid[0] && ipnet_init())
+-				printf("net: no utun: joining without IP\n");
++				radio_err_fatal = 1;	/* 0014 */
++			} else {
++				radio_up = 1;
++				if (bridge_open() != 0 && conf_ssid[0] && ipnet_init())
++					printf("net: no utun: joining without IP\n");
++			}
+ 		}
+ 	}
+ 	radio_summary();
