@@ -110,6 +110,7 @@ jobs:
           ( cd "$out" && shasum -a 256 wland netsvc > SHA256SUMS )
           python3 - "$out" "$WIFI_PATCHES" <<'PY'
           import hashlib, json, pathlib, re, sys
+          import os
           out = pathlib.Path(sys.argv[1])
           patches = pathlib.Path(sys.argv[2])
           rmtfs = pathlib.Path('donor/phone/wifi/rmtfs.c').read_text()
@@ -122,6 +123,9 @@ jobs:
               'donor': 'Yofuness/ios-sunfish',
               'donor_commit': 'f09fdb58a2c074d131072947b247240532b7d97d',
               'variant': 'wland-4mb',
+              'workflow_commit': os.environ.get('GITHUB_SHA'),
+              'workflow_ref': os.environ.get('GITHUB_REF_NAME'),
+              'workflow_run': os.environ.get('GITHUB_RUN_ID'),
               'rmtfs_buf_size': hex(buf),
               'rmtfs_buffer_pa': ['0xE1001000', '0xE1401000'],
               'patches': {str(p.name): hashlib.sha256(p.read_bytes()).hexdigest()
