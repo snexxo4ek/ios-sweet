@@ -21,7 +21,16 @@ import urllib.request
 REPO = "DC28088/ios-sweet"
 COMMIT = "01008be10106c40a2eba88dd28f19bd366051d89"
 DIR = "userspace/wifi/wland-0239"
-BASE = f"https://raw.githubusercontent.com/{REPO}/{COMMIT}/{DIR}"
+
+# Per-patch source commits for files that changed after the manifest of the
+# artifact the phone was tested with.  0012 v4 (01008be, 2026-11-24 01:31)
+# changes the DIAG server/client encoding; the published 0239 artifact
+# (`/tmp/wifi-0239/wifi-build.json`, wland sha256 50211bc5...) records v3
+# (86e0903c, commit 0675cb5).  Follow the manifest so the 4 MiB rebuild differs
+# from the tested stack only in rmtfs BUF_SIZE, not in DIAG behaviour.
+SOURCES = {
+	"0012-sweet-modem-diag-f3": "0675cb5f97cb2a09d3a1e554517b5868717cd417",
+}
 
 # sha256 of every patch at COMMIT (wifi-build.json of the 0239 artifact lists
 # 0001..0011 identically; 0012 is the v4 revision from 2026-11-24).
@@ -37,7 +46,7 @@ PATCHES = {
 	"0009-sweet-wlan-pd-servreg-doorbell": "6b816beaf21a8ca971705a98fa667f3297228f2823f1e7a4a9c478193f3124a4",
 	"0010-sweet-bb-128-ports": "ff5d4f9e54e420e4ebfa5a1f022744267c562adc522c61aeed04b41b8e78ea7e",
 	"0011-sweet-pdm-hold-elf-loader": "f377cb875bf944c67c011296a7bd48a719ea7fbc03224de980c0d2f7eca71b1f",
-	"0012-sweet-modem-diag-f3": "08795ce271eb84575bc8cd0d542ba87549f09aeb298acb5beda0403746d814ef",
+	"0012-sweet-modem-diag-f3": "86e0903cda4012b9e2505edbddca75a43098e75cf707396b099c9e1a785becc5",
 }
 
 
@@ -62,16 +71,18 @@ def main():
 	dest = pathlib.Path(a.dest)
 	dest.mkdir(parents=True, exist_ok=True)
 	for name, want in PATCHES.items():
-		url = f"{BASE}/{name}.patch"
+		src = SOURCES.get(name, COMMIT)
+		url = f"https://raw.githubusercontent.com/{REPO}/{src}/{DIR}/{name}.patch"
 		data = fetch(url)
 		got = hashlib.sha256(data).hexdigest()
 		if got != want:
 			raise SystemExit(f"error: {name}.patch: sha256 {got} != pinned {want}\n"
-					 f"       the patch set at {REPO}@{COMMIT[:12]} changed; "
+					 f"       the patch set at {REPO}@{src[:12]} changed; "
 					 "update tools/wifi-fetch-patches.py deliberately")
 		(dest / f"{name}.patch").write_bytes(data)
-		print(f"ok   {name}.patch {got[:12]}")
-	print(f"{len(PATCHES)} patches from {REPO}@{COMMIT[:12]} -> {dest}")
+		origin = "" if src == COMMIT else f" (from {src[:12]})"
+		print(f"ok   {name}.patch {got[:12]}{origin}")
+	print(f"{len(PATCHES)} patches -> {dest} (base {REPO}@{COMMIT[:12]})")
 
 
 if __name__ == "__main__":
