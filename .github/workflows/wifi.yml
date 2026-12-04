@@ -65,11 +65,23 @@ jobs:
 
       - name: Apply the patch stack
         run: |
-          # 0013 is ours, applied on top of the pinned 12; copied into the
-          # patches dir so the glob applies it after 0012 and it lands in
-          # wifi-build.json. It skips servreg RESTART_PD while wlan_pd is
-          # `uninit` (see the patch header).
+          # 0013 + 0014 are ours, applied on top of the pinned 12; copied into
+          # the patches dir so the glob applies them after 0012 and they land
+          # in wifi-build.json.
+          # 0013 skips servreg RESTART_PD while wlan_pd is `uninit`.
+          # 0014 (wlan_pd start on sweet_k6a + battery watchdog):
+          #   - pd-mapper answers `kernel/elf_loader` -> `msm/modem/wlan_pd`
+          #     immediately (don't hold for service 0x47 that k6a never emits;
+          #     WLAND_PDM_HOLD=1 restores 0011), and sends a well-formed
+          #     domain_list (inner count zeroed; no stack garbage to the modem).
+          #   - link_kick stops ringing APCS once `wland_quiesce` is set.
+          #   - wland battery watchdog in net(): if the Wi-Fi radio is not up
+          #     within 30 s (WLAND_RADIO_TIMEOUT_MS, default 30000), or the
+          #     modem reports smp2p ERR-FATAL / WLFW or radio start failed,
+          #     stop all polling/doorbell retries and sleep(60) forever; never
+          #     spin; launchd KeepAlive cannot respawn it.
           cp userspace/wifi/wland-4mb/0013-sweet-servreg-no-pdrestart-uninit.patch "$WIFI_PATCHES/"
+          cp userspace/wifi/wland-4mb/0014-sweet-wlan-pd-start-and-radio-watchdog.patch "$WIFI_PATCHES/"
           for p in "$WIFI_PATCHES"/*.patch; do
             git -C donor apply --verbose "$p"
           done
