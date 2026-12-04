@@ -65,6 +65,11 @@ jobs:
 
       - name: Apply the patch stack
         run: |
+          # 0013 is ours, applied on top of the pinned 12; copied into the
+          # patches dir so the glob applies it after 0012 and it lands in
+          # wifi-build.json. It skips servreg RESTART_PD while wlan_pd is
+          # `uninit` (see the patch header).
+          cp userspace/wifi/wland-4mb/0013-sweet-servreg-no-pdrestart-uninit.patch "$WIFI_PATCHES/"
           for p in "$WIFI_PATCHES"/*.patch; do
             git -C donor apply --verbose "$p"
           done
