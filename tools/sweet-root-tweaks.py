@@ -11,7 +11,11 @@ screen (image versions v8-v14 in NOTES.md):
 
   launchd.plist   _PanicOnCrash -> _PanicOnCrasX (a crashing daemon must not
                   panic the system); CommCenter jobs removed (no baseband: it
-                  crash-loops and Setup blocks on its CoreTelephony XPC)
+                  crash-loops and Setup blocks on its CoreTelephony XPC);
+                  background daemons that crash-loop while the screen sleeps
+                  (chronod, PosterBoard, analyticsd, ReportCrash) removed, and
+                  the poster / lock-screen widget app extensions unregistered
+                  (AegirPoster, CollectionsPoster, LockScreenPeopleWidget)
   containers      /private/var/containers/{Bundle,Data/System,Shared/SystemGroup,Temp}
                   (on iOS they live on the data volume)
   migration       LastSystemVersion so DataMigration does not run for an hour
@@ -58,6 +62,29 @@ def merge_pref(root, name, values):
     print('pref', name, sorted(values))
 
 
+# Daemons that spin/crash while the display sleeps. They are launchd jobs, so
+# removing the job is enough (same pattern as CommCenter). chronod (ChronoCore,
+# lock-screen widgets), PosterBoard (poster rendering), analyticsd (CoreAnalytics)
+# and ReportCrash all run in the background; on this port they burn a core and
+# crash-loop when the screen is off.
+DISABLED_DAEMONS = {
+    'com.apple.CommCenter',     # no baseband (existing reason)
+    'com.apple.chronod',
+    'com.apple.PosterBoard',
+    'com.apple.analyticsd',
+    'com.apple.ReportCrash',
+}
+
+# App extensions are launched through launchd's AppExtensions table, not through
+# LaunchDaemons, so they need their own entry removed. These are the poster and
+# lock-screen widget providers that crash-loop with PosterBoard/SpringBoard.
+DISABLED_EXTENSIONS = {
+    '/System/Library/CoreServices/AegirProxyApp.app/PlugIns/AegirPoster.appex',
+    '/System/Library/PrivateFrameworks/WallpaperKit.framework/PlugIns/CollectionsPoster.appex',
+    '/Applications/PeopleViewService.app/PlugIns/LockScreenPeopleWidget_iOSExtension.appex',
+}
+
+
 def launchd(root):
     path = os.path.join(root, 'System/Library/xpc/launchd.plist')
     st = os.stat(path)
@@ -68,11 +95,16 @@ def launchd(root):
         if '_PanicOnCrash' in job:
             job['_PanicOnCrasX'] = job.pop('_PanicOnCrash')
             renamed += 1
-    removed = [k for k, j in jobs.items() if j.get('Label') == 'com.apple.CommCenter']
+    removed = [k for k, j in jobs.items() if j.get('Label') in DISABLED_DAEMONS]
     for k in removed:
         del jobs[k]
+    extensions = plist.get('AppExtensions', {})
+    unregistered = [k for k in extensions if k in DISABLED_EXTENSIONS]
+    for k in unregistered:
+        del extensions[k]
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
-    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed')
+    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} background jobs removed, '
+          f'{len(unregistered)} app extensions unregistered')
 
 
 def containers(root):

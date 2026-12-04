@@ -1,0 +1,239 @@
+From: HakiOS
+Subject: [PATCH 0176] sweet power: display off drops both CPU clusters and the GPU (sweetpower=0 off)
+
+0079 fades the panel to black on RequestPowerChange(0) but leaves the panel
+powered and every clock at its bring-up maximum: the shim pinned the OSM to
+silver perf state 8 / gold 10 (1708.8 / 1939.2 MHz, shim/gpuprobe.c
+cpu_boost()) and asked the GMU for DCVS level 6 (650 MHz) once, and XNU has
+no cpufreq. 0096 proved idle cores already execute WFI (osfmk/arm64/cpu.c
+cpu_idle, wfi=1), so the heat is the ceiling, not a spinning idle loop.
+
+This adds bsd/dev/sweet_power.c, mapped on the first transition and called
+from the same kSweetFBRequestPowerChange case as the fade:
+
+  off: both OSM perf-state registers (CPUFREQ0/1 + 0x920, the shim's own
+       register) to 0 = 300 MHz; GMU DCVS to level 2 = 267 MHz with the
+       shim's set/ack handshake (H2G bit 23, G2H bit 31, H2G bit 31 clear);
+  on:  the saved levels, never below the shim's 8/10 and 650 MHz, so a
+       register that reads back 0 cannot leave the phone at 300 MHz.
+
+Deliberately not attempted: PSCI CPU_SUSPEND/C2 (the stock idle path is
+already WFI; cluster collapse needs its own bring-up) and GX power collapse
+(the GPU must stay alive for CoreAnimation and the shim owns the rail).
+Default on while the display is off; sweetpower=0 leaves both clocks alone.
+Not built, not device-tested.
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 7c1b1a3..afd79f4 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -120,6 +120,7 @@ bsd/dev/flame_sta.c		standard
+ bsd/dev/flame_wlan.c		standard
+ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_thermal.c			standard
++bsd/dev/sweet_power.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_power.c b/bsd/dev/sweet_power.c
+new file mode 100644
+index 0000000..727fd7b
+--- /dev/null
++++ b/bsd/dev/sweet_power.c
+@@ -0,0 +1,175 @@
++/*
++ * 0176: display-off power, CPU and GPU.
++ *
++ * 0079 already fades the panel to black on RequestPowerChange(0), but the
++ * panel stays powered and nothing lowers a clock: the boot shim pinned the OSM
++ * to the top of its LUT (silver perf state 8 = 1708.8 MHz, gold 10 =
++ * 1939.2 MHz, shim/gpuprobe.c cpu_boost()) and asked the GMU for DCVS level 6
++ * (650 MHz) once, and XNU has no cpufreq of its own. 0096 showed that idle
++ * cores already execute WFI (osfmk/arm64/cpu.c cpu_idle, tunable wfi=1), so
++ * the leak is the ceiling, not a spinning idle thread: eight cores at 1.7/1.9
++ * GHz and a 650 MHz GPU behind a black screen is what heats the phone.
++ *
++ * On display off this writes the OSM perf-state register of both clusters to 0
++ * (the lowest LUT entry, 300 MHz, the same register the shim writes) and asks
++ * the GMU for DCVS level 2 (267 MHz, the lowest level the shim's own loop
++ * proves the GMU accepts). On display on it restores what it saved, with the
++ * shim's 8/10 as a floor so a register that reads back 0 can never leave the
++ * CPU at 300 MHz while the screen is on.
++ *
++ * Not done here, on purpose: PSCI CPU_SUSPEND/C2 (the idle path is stock and
++ * WFI is already there; a cluster-collapse patch needs its own bring-up) and
++ * GX power collapse (the GPU stays alive for CoreAnimation and the shim owns
++ * the rail; the GMU's own DCVS is the part that can be moved safely).
++ *
++ * Default on while the display is off; boot-arg sweetpower=0 leaves both
++ * clocks alone. Every transition is logged once, so a boot says what it did.
++ * The CPUFREQ blocks are mapped on the first transition, never during boot.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++#include <machine/machine_routines.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t sweet_gpu_regs(void);        /* bsd/dev/sweet_gpu.c (0082) */
++
++/* qcom-cpufreq-hw v1 / OSM, sm7150 DT: freq-domain0 0x18323000, domain1 0x18325800. */
++#define CPUFREQ0_PA             0x18323000u
++#define CPUFREQ1_PA             0x18325800u
++#define CPUFREQ_MAP_SIZE        0x1000u
++#define CPUFREQ_PERF_STATE      0x920u
++#define CPU_SILVER_ON           8u      /* shim/gpuprobe.c cpu_boost() */
++#define CPU_GOLD_ON             10u
++
++/* The same GMU registers and handshake the shim uses (shim/gpuprobe.c). */
++#define GREG(o)                 (4u * (o))
++#define GPUCC_GX_GDSCR          (0x90000u + 0x100c)
++#define GMU_DCVS_ACK_OPTION     0x1cbfcu
++#define GMU_DCVS_PERF_SETTING   0x1cbfdu
++#define GMU_DCVS_BW_SETTING     0x1cbfeu
++#define GMU_DCVS_RETURN         0x1cbffu
++#define GMU_G2H_CLR             0x1f991u
++#define GMU_G2H_INFO            0x1f992u
++#define GMU_H2G_SET             0x1f994u
++#define GPU_DCVS_LOW            2u      /* 267 MHz: lowest level the shim tries */
++#define GPU_DCVS_ON             6u      /* 650 MHz: what the shim asked for */
++
++static volatile uint8_t *sweet_cpuclk[2];
++static uint32_t sweet_cpu_saved[2];
++static uint32_t sweet_gpu_saved;
++static bool sweet_power_mapped;
++static bool sweet_power_off;
++static bool sweet_power_said_off;
++static bool sweet_power_enabled = true;
++
++static inline uint32_t
++sweet_power_rd(volatile uint8_t *base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++sweet_power_wr(volatile uint8_t *base, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++sweet_power_map(void)
++{
++	int enabled = 1;
++
++	if (sweet_power_mapped) {
++		return;
++	}
++	sweet_power_mapped = true;
++	if (PE_parse_boot_argn("sweetpower", &enabled, sizeof(enabled))) {
++		sweet_power_enabled = enabled != 0;
++	}
++	sweet_cpuclk[0] = (volatile uint8_t *)ml_io_map(CPUFREQ0_PA, CPUFREQ_MAP_SIZE);
++	sweet_cpuclk[1] = (volatile uint8_t *)ml_io_map(CPUFREQ1_PA, CPUFREQ_MAP_SIZE);
++}
++
++/* The GMU handshake from the shim: write the level, set DCVS_SET (23), wait for the ack (31). */
++static int
++sweet_gpu_dcvs(volatile uint8_t *gpu, uint32_t level)
++{
++	uint32_t ret;
++	int ack = 0;
++
++	sweet_power_wr(gpu, GREG(GMU_DCVS_ACK_OPTION), 0);
++	sweet_power_wr(gpu, GREG(GMU_DCVS_PERF_SETTING), (3u << 28) | (level & 0xffu));
++	sweet_power_wr(gpu, GREG(GMU_DCVS_BW_SETTING), 0xff);
++	sweet_power_wr(gpu, GREG(GMU_H2G_SET), 1u << 23);
++	for (int i = 0; i < 1000; i++) {
++		if (sweet_power_rd(gpu, GREG(GMU_G2H_INFO)) & (1u << 31)) {
++			ack = 1;
++			break;
++		}
++		delay(100);                     /* up to 100 ms */
++	}
++	ret = sweet_power_rd(gpu, GREG(GMU_DCVS_RETURN));
++	sweet_power_wr(gpu, GREG(GMU_H2G_SET), 1u << 31);      /* clear DCVS_SET */
++	sweet_power_wr(gpu, GREG(GMU_G2H_CLR), 1u << 31);      /* clear the ack */
++	return ack && ret == 0 ? 0 : -1;
++}
++
++void
++sweet_power_display(bool on)
++{
++	volatile uint8_t *gpu;
++	uint32_t gpu_want = 0;
++
++	sweet_power_map();
++	if (!sweet_power_enabled || sweet_power_off == !on) {
++		return;                         /* off by boot-arg, or no transition (backboardd repeats itself) */
++	}
++	sweet_power_off = !on;
++
++	if (!on) {
++		sweet_cpu_saved[0] = sweet_power_rd(sweet_cpuclk[0], CPUFREQ_PERF_STATE);
++		sweet_cpu_saved[1] = sweet_power_rd(sweet_cpuclk[1], CPUFREQ_PERF_STATE);
++		/* both clusters to LUT entry 0 (300 MHz); the OSM sets the voltage */
++		sweet_power_wr(sweet_cpuclk[0], CPUFREQ_PERF_STATE, 0);
++		sweet_power_wr(sweet_cpuclk[1], CPUFREQ_PERF_STATE, 0);
++
++		gpu = (volatile uint8_t *)sweet_gpu_regs();
++		if (gpu != NULL && (sweet_power_rd(gpu, GPUCC_GX_GDSCR) & (1u << 31))) {
++			uint32_t v = sweet_power_rd(gpu, GREG(GMU_DCVS_PERF_SETTING)) & 0xffu;
++			sweet_gpu_saved = v >= GPU_DCVS_LOW ? v : GPU_DCVS_ON;
++			gpu_want = sweet_gpu_dcvs(gpu, GPU_DCVS_LOW) == 0 ? GPU_DCVS_LOW : 0;
++		}
++		if (!sweet_power_said_off) {
++			sweet_power_said_off = true;
++			printf("SWEET POWER: display off: cpu %u/%u -> 0/0, gpu %u %s\n",
++			    sweet_cpu_saved[0], sweet_cpu_saved[1], sweet_gpu_saved,
++			    gpu_want != 0 ? "-> 2" : "(unchanged: gmu not ready)");
++		}
++		return;
++	}
++
++	/* Restore, but never below the shim's working point. */
++	sweet_cpu_saved[0] = sweet_cpu_saved[0] < CPU_SILVER_ON ? CPU_SILVER_ON : sweet_cpu_saved[0];
++	sweet_cpu_saved[1] = sweet_cpu_saved[1] < CPU_GOLD_ON ? CPU_GOLD_ON : sweet_cpu_saved[1];
++	sweet_power_wr(sweet_cpuclk[0], CPUFREQ_PERF_STATE, sweet_cpu_saved[0]);
++	sweet_power_wr(sweet_cpuclk[1], CPUFREQ_PERF_STATE, sweet_cpu_saved[1]);
++
++	gpu = (volatile uint8_t *)sweet_gpu_regs();
++	if (gpu != NULL && (sweet_power_rd(gpu, GPUCC_GX_GDSCR) & (1u << 31))) {
++		uint32_t want = sweet_gpu_saved >= GPU_DCVS_LOW ? sweet_gpu_saved : GPU_DCVS_ON;
++		gpu_want = sweet_gpu_dcvs(gpu, want) == 0 ? want : 0;
++	}
++	sweet_power_said_off = false;
++	printf("SWEET POWER: display on: cpu %u/%u, gpu %u%s\n",
++	    sweet_cpu_saved[0], sweet_cpu_saved[1],
++	    gpu_want != 0 ? gpu_want : (sweet_gpu_saved >= GPU_DCVS_LOW ? sweet_gpu_saved : GPU_DCVS_ON),
++	    gpu_want != 0 ? "" : " (not applied: gmu not ready)");
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 7fdb23e..9268af1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -45,6 +45,7 @@ extern "C" uint32_t redwood_gpu_last(void);
+ extern "C" void redwood_gpu_report(const char *why);
+ extern "C" void sweet_therm_start(void);                                  /* 0143, bsd/dev/sweet_thermal.c */
+ extern "C" void sweet_therm_log(void);                                    /* 0143 */
++extern "C" void sweet_power_display(bool on);                             /* 0176, bsd/dev/sweet_power.c */
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -2616,6 +2617,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++			/* 0176: off drops the clocks as the 7-step fade starts; on restores them before the redraw */
++			sweet_power_display(!off);
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:

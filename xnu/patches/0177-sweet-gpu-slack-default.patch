@@ -1,0 +1,39 @@
+From: HakiOS
+Subject: [PATCH 0177] sweet gpu: gpu_slack on by default, so GMEM does not need sweetmetal_fddebug=sysmem
+
+0164 maps one spare 64 KiB granule after every imported IOSurface, so the
+16x4-block GMEM restore can read past the surface's own bytes without taking
+an SMMU translation fault. It was opt-in only for its A/B boot; that boot ran
+(0165b): no SMMU, no FAR, no THE GPU DID NOT, GMEM 2.21 of 6.4 batches a
+command buffer, GPU 21.95 -> 18.87 ms a submission (+12 % submissions), and
+0170g repeated it at 60 Hz with forced GMEM and 0 faults.
+
+So the default becomes 1: a boot with no sweetmetal_fddebug=sysmem now tiles
+instead of running the workaround. gpu_slack=0 still gives the 0164 default
+back. Nothing else changes; the window accounting is the same (the slack is
+returned with the buffer in freeBuffer/reap/dropKept).
+
+This is the userland-facing fix for the over-fetch: the library cannot repair
+it (the height rounding happens inside freedreno's mem<->GMEM blits, and an
+IOSurface's allocation is fixed), and 0020's DontCare discard only removes
+restores that are not needed, not the rounding of the ones that are.
+Not built, not device-tested on this tree.
+---
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 2fea7d7..bc3eb8a 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -200,10 +200,11 @@ struct redwood_show {
+  * stops the ring. `gpu_slack=1` gives an imported surface one spare 64 KiB granule in the GPU's
+  * window, mapped to a scratch page, so the over-fetch reads bytes nobody looks at instead of
+  * faulting. Only surfaces: Mesa's own buffers are over-allocated already, and every kilobyte given
+- * away here is one the 512 MiB window does not have. Default off.
++ * away here is one the 512 MiB window does not have. 0177: on by default; gpu_slack=0 restores
++ * the old mapping (a boot that must run with sweetmetal_fddebug=sysmem does not need it).
+  */
+ #define GPU_SLACK               0x10000ull
+-static TUNABLE(uint32_t, gGPUSlack, "gpu_slack", 0);
++static TUNABLE(uint32_t, gGPUSlack, "gpu_slack", 1);
+ /* 0165: boot-arg gpu_ts=1 (also read by SweetAdreno.cpp): GPU timestamps of each submission, logged with the statistics */
+ static TUNABLE(uint32_t, gGPUTs, "gpu_ts", 0);
+ static bool gGPUTsTold;
