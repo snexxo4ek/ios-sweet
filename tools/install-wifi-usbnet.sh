@@ -2,6 +2,7 @@
 # Install the prebuilt Wi-Fi + USB-network payload into the sweet iOS root image.
 #
 #   sudo tools/install-wifi-usbnet.sh [--dry-run] [--skip-rmtfs] [--console]
+#                                     [--accept-rebuilt]
 #
 # 1. fsck.hfsplus -fy and mount ROOT_IMG at MNT;
 # 2. /private/var/local/bin/{wland,netsvc} (0755, root:wheel);
@@ -18,9 +19,14 @@
 #   RMTFS_FW  /media/rukozhop/data1/ios-sweet-data/rmtfs_fw
 #   MNT       /mnt/iosroot
 #
-# The binaries are the DC28088/ios-sweet artifact sweet-wifi-0239-ios16 (donor
-# Yofuness/ios-sunfish @f09fdb5 + userspace/wifi/wland-0239/0001..0012); nothing is
-# built here. --console also runs tools/patch-launchd-plist.py on the two jobs
+# The default binaries are the DC28088/ios-sweet artifact sweet-wifi-0239-ios16
+# (donor Yofuness/ios-sunfish @f09fdb5 + userspace/wifi/wland-0239/0001..0012).
+# A rebuilt wland (workflow wifi.yml, artifact wland-4mb: same donor and patches,
+# rmtfs BUF_SIZE raised to 4 MiB) is accepted as-is: each binary is checked
+# against its SHA256SUMS entry and, when they disagree, against the artifact's
+# own wifi-build.json `files` map.  An artifact without either manifest needs
+# --accept-rebuilt, which only warns and prints the installed hashes.
+# --console also runs tools/patch-launchd-plist.py on the two jobs
 # (stdout/stderr to /dev/console); that helper additionally renames _PanicOnCrash in
 # every job, so it is opt-in. --skip-rmtfs allows an install without the EFS images.
 #
@@ -38,9 +44,10 @@ MNT=${MNT:-/mnt/iosroot}
 DRY=0
 SKIP_RMTFS=0
 CONSOLE=0
+ACCEPT_REBUILT=0
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
-usage() { sed -n '2,28p' "$0"; }
+usage() { sed -n '2,34p' "$0"; }
 say()   { printf '* %s\n' "$*"; }
 warn()  { printf 'warning: %s\n' "$*" >&2; }
 die()   { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -50,6 +57,7 @@ for a in "$@"; do
 	--dry-run)    DRY=1 ;;
 	--skip-rmtfs) SKIP_RMTFS=1 ;;
 	--console)    CONSOLE=1 ;;
+	--accept-rebuilt) ACCEPT_REBUILT=1 ;;
 	-h|--help)    usage; exit 0 ;;
 	*)            die "unknown argument: $a (see --help)" ;;
 	esac
@@ -72,13 +80,69 @@ esac
 
 need "$WIFI_SRC/wland"
 need "$WIFI_SRC/netsvc"
-if [ -f "$WIFI_SRC/SHA256SUMS" ]; then
-	( cd "$WIFI_SRC" && sha256sum -c --quiet SHA256SUMS ) ||
-		die "checksum mismatch in $WIFI_SRC (corrupt or wrong artifact)"
-	say "artifact: SHA256SUMS ok (wland, netsvc)"
-else
-	warn "no $WIFI_SRC/SHA256SUMS: wland/netsvc are not checksum-verified"
-fi
+# Accept both the published donor artifact (SHA256SUMS) and a rebuilt wland
+# (wifi.yml -> wland-4mb, whose SHA256SUMS describes its own bytes).  A rebuilt
+# binary placed next to the donor's old SHA256SUMS still passes when the
+# artifact's wifi-build.json lists it.
+python3 - "$WIFI_SRC" "$ACCEPT_REBUILT" <<'PY' ||
+import hashlib, json, pathlib, sys
+
+src = pathlib.Path(sys.argv[1])
+accept = sys.argv[2] == '1'
+names = ('wland', 'netsvc')
+actual = {n: hashlib.sha256((src / n).read_bytes()).hexdigest() for n in names}
+
+sums = {}
+sp = src / 'SHA256SUMS'
+if sp.exists():
+	for line in sp.read_text().splitlines():
+		line = line.strip()
+		if not line or line.startswith('#'):
+			continue
+		parts = line.split(None, 1)
+		if len(parts) == 2:
+			sums[parts[1].lstrip('*')] = parts[0].lower()
+
+manifest = {}
+mp = src / 'wifi-build.json'
+if mp.exists():
+	try:
+		manifest = {k: str(v).lower()
+			    for k, v in (json.loads(mp.read_text()).get('files') or {}).items()}
+	except (OSError, ValueError) as e:
+		raise SystemExit(f'error: {mp}: {e}')
+
+bad = []
+for n in names:
+	a = actual[n]
+	s = sums.get(n)
+	m = manifest.get(n)
+	if s == a:
+		print(f'ok   {n} sha256 {a} (SHA256SUMS)')
+	elif m == a:
+		extra = ', SHA256SUMS is the donor build' if s else ''
+		print(f'ok   {n} sha256 {a} (wifi-build.json{extra})')
+	elif s or m:
+		want = s or m
+		if accept:
+			print(f'warn {n} sha256 {a}, not the pinned {want}; '
+			      'accepted with --accept-rebuilt', file=sys.stderr)
+		else:
+			bad.append(f'{n}: have {a}, expected {want}')
+	elif accept:
+		print(f'warn {n} sha256 {a}; no hash to compare, accepted with '
+		      '--accept-rebuilt', file=sys.stderr)
+	else:
+		print(f'warn {n} sha256 {a}; not listed in SHA256SUMS/wifi-build.json',
+		      file=sys.stderr)
+for b in bad:
+	print(f'error: {b}', file=sys.stderr)
+if bad:
+	print('error: artifact checksum mismatch (use --accept-rebuilt for a '
+	      'deliberate rebuild)', file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+	die "checksum verification failed in $WIFI_SRC"
 
 need "$MODEM_FW/wlanmdsp.mbn"
 need "$MODEM_FW/modem.mdt"
@@ -131,7 +195,7 @@ if [ "$DRY" = 1 ]; then
 	say "launchd      + org.ios-sweet.wland (/var/local/bin/wland auto, RunAtLoad)"
 	say "             + org.ios-sweet.netsvc (/var/local/bin/netsvc up, RunAtLoad, retry on failure)"
 	[ "$CONSOLE" = 1 ] && say "console      patch-launchd-plist.py for both jobs"
-	say "then         rm wland.boot, umount, raw2simg.py -> $OUT_SIMG"
+	say "then         rm wland.boot + rmtfs/.buffer, umount, raw2simg.py -> $OUT_SIMG"
 	exit 0
 fi
 
@@ -293,6 +357,12 @@ fi
 
 rm -f "$MNT/private/var/local/wland.boot"
 say "removed stale /private/var/local/wland.boot (wland keys its start on boottime)"
+# rmtfs records its hyp_assign buffer (pa + kern.boottime seconds) in .buffer
+# and reuses it within the same boot.  A rebuilt wland with a larger BUF_SIZE
+# must not reuse the old, smaller mapping, so forget it here; outside that boot
+# the file is stale anyway.
+rm -f "$MNT/private/var/local/fw/rmtfs/.buffer"
+say "removed stale /private/var/local/fw/rmtfs/.buffer (rmtfs re-runs hyp_assign)"
 sync
 
 # ---- unmount and rebuild the sparse image ------------------------------------
