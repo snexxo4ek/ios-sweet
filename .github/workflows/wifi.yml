@@ -80,8 +80,16 @@ jobs:
           #     modem reports smp2p ERR-FATAL / WLFW or radio start failed,
           #     stop all polling/doorbell retries and sleep(60) forever; never
           #     spin; launchd KeepAlive cannot respawn it.
+          # 0015 (wlanmdsp progress): a single link_poll() can serve the whole
+          #   3.8 MB wlanmdsp.mbn read (~40 s on the device), so the 30 s
+          #   deadline expired 33 ms after `tftp: read done`, before wlan_pd
+          #   could report up. tftp.c now exports transfer progress and a
+          #   `wlanmdsp.mbn delivered` flag; net() re-arms on real progress,
+          #   gives the PD one more timeout after delivery, and asks servreg
+          #   for the state once more. Battery protection is unchanged.
           cp userspace/wifi/wland-4mb/0013-sweet-servreg-no-pdrestart-uninit.patch "$WIFI_PATCHES/"
           cp userspace/wifi/wland-4mb/0014-sweet-wlan-pd-start-and-radio-watchdog.patch "$WIFI_PATCHES/"
+          cp userspace/wifi/wland-4mb/0015-sweet-wlan-fw-progress-watchdog.patch "$WIFI_PATCHES/"
           for p in "$WIFI_PATCHES"/*.patch; do
             git -C donor apply --verbose "$p"
           done
