@@ -1,0 +1,174 @@
+diff --git a/phone/wifi/servreg.c b/phone/wifi/servreg.c
+index 431eb39..fb5add8 100644
+--- a/phone/wifi/servreg.c
++++ b/phone/wifi/servreg.c
+@@ -78,6 +78,21 @@ void servreg_poll(void)
+ 	send_req(1, SERVREG_REGISTER_LISTENER, &q);
+ }
+ 
++/*
++ * 0015: wlanmdsp.mbn has been served. The first REGISTER_LISTENER (20 s after
++ * the link came up) runs while the modem is still reading the 3.8 MB image and
++ * correctly sees `uninit`; 0013 then keeps it from restarting the PD. Ask once
++ * more after the image is in, so the log shows whether wlan_pd reached `up`
++ * (and STATE_UPDATED arrives) instead of dying in the battery watchdog first.
++ */
++void servreg_rearm(void)
++{
++	if (!nf_known || wlfw_seen)
++		return;
++	step = 0;
++	ask_at = link_ms() + 1000;	/* let the modem finish the transfer/PD transition */
++}
++
+ static void result(const struct qmi_msg *m, uint16_t *res, uint16_t *err)
+ {
+ 	uint16_t l = 0;
+diff --git a/phone/wifi/servreg.h b/phone/wifi/servreg.h
+index d77ffe9..7e8591c 100644
+--- a/phone/wifi/servreg.h
++++ b/phone/wifi/servreg.h
+@@ -5,5 +5,6 @@
+ #define SERVREG_PORT	0x21	/* our client port */
+ void servreg_new_server(uint32_t service, uint32_t instance, uint32_t node, uint32_t port);
+ void servreg_poll(void);
++void servreg_rearm(void);
+ void servreg_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n);
+ #endif
+diff --git a/phone/wifi/tftp.c b/phone/wifi/tftp.c
+index 16ef3e9..b6fa6ea 100644
+--- a/phone/wifi/tftp.c
++++ b/phone/wifi/tftp.c
+@@ -10,11 +10,21 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ #include "link.h"
+ #include "tftp.h"
+ 
++/* 0015: progress accounting for wland's battery watchdog.  wlanmdsp.mbn is
++ * 3812144 bytes over 1 KiB blocks; a single link_poll() can serve the whole
++ * transfer (ACK handling sends the next window from rx_one), so net() cannot
++ * see progress between iterations.  A wall-clock 30 s deadline from net()
++ * start therefore expired 33 ms after `tftp: read done` on the device. */
++uint64_t tftp_last_progress;
++int tftp_wlan_active;
++int tftp_wlan_fw_done;
++
+ #define RO_PREFIX	"/readonly/firmware/image/"
+ #define RW_PREFIX	"/readwrite/"
+ #define FW_DIR		"/var/local/fw/modem"
+@@ -31,6 +41,8 @@ static struct xfer {
+ 	int done;
+ 	int pending;			/* an ACK that came in while a window was going out */
+ 	uint16_t pending_blk;
++	int is_wlan;			/* 0015: this read is wlanmdsp.mbn */
++	uint32_t last_acked;		/* 0015: blocks the client has accepted */
+ } xf[TFTP_XFERS];
+ int tftp_verbose = 0;
+ 
+@@ -65,6 +77,8 @@ static void xfer_close(int i)
+ {
+ 	if (xf[i].fd >= 0)
+ 		close(xf[i].fd);
++	if (xf[i].is_wlan)
++		tftp_wlan_active = 0;	/* 0015 */
+ 	xf[i].used = 0;
+ }
+ 
+@@ -146,6 +160,18 @@ static void request(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n, int
+ 	char tsize_s[24] = "";
+ 	const char *o = mode < end ? mode + strlen(mode) + 1 : end;
+ 	x->fd = open_path(file, write);
++	if (!write && x->fd >= 0) {
++		/* 0015: remember the WLAN firmware read so net() can tell a slow
++		 * 3.8 MB download from a dead radio and re-check wlan_pd after it. */
++		const char *base = strrchr(file, '/');
++		base = base ? base + 1 : file;
++		if (!strcasecmp(base, "wlanmdsp.mbn")) {
++			x->is_wlan = 1;
++			tftp_wlan_active = 1;
++			tftp_wlan_fw_done = 0;	/* a new read starts a new grace period */
++			tftp_last_progress = link_ms();
++		}
++	}
+ 	struct stat st;
+ 	if (x->fd >= 0 && !fstat(x->fd, &st))
+ 		x->size = (uint64_t)st.st_size;
+@@ -226,6 +252,15 @@ void tftp_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
+ 	if (tftp_verbose)
+ 		printf("[%6llu] tftp: xfer %d op %u blk %u (sent %u)\n", (unsigned long long)link_ms(), i, op, blk, x->last_sent);
+ 	if (op == OP_ACK && !x->write) {
++		/*
++		 * 0015: only an ACK for a block past the last accepted one is progress. A
++		 * retransmission after a client timeout (the `resend after block` path)
++		 * must not keep the battery watchdog happy while the modem is stuck.
++		 */
++		if ((int16_t)(blk - x->last_acked) > 0) {
++			x->last_acked = blk;
++			tftp_last_progress = link_ms();
++		}
+ 		/*
+ 		 * Sending a block can wait for a GLINK intent, and that wait handles what comes
+ 		 * in, this ACK path included: note the ACK and let the outer call act on it.
+@@ -241,6 +276,8 @@ void tftp_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
+ 		if (x->done && blk == (uint16_t)x->last_sent) {
+ 			printf("tftp: read done (%u blocks; intents: done %u reuse %u requested %u, %u ms waiting)\n", x->last_sent,
+ 			       link_stats[0], link_stats[1], link_stats[2], link_stats[3]);
++			if (x->is_wlan)
++				tftp_wlan_fw_done = 1;	/* 0015: let wland retry servreg / wait for wlan_pd */
+ 			xfer_close(i);
+ 		} else {
+ 			/* the window's end, or a repeated ACK (client timeout): go on from the block after it */
+diff --git a/phone/wifi/tftp.h b/phone/wifi/tftp.h
+index 11c5b2f..38e6674 100644
+--- a/phone/wifi/tftp.h
++++ b/phone/wifi/tftp.h
+@@ -8,4 +8,8 @@
+ #define TFTP_MAX_BLKSIZE 1024
+ int tftp_init(void);
+ void tftp_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n);
++/* 0015: wland's watchdog progress signals (tftp.c) */
++extern uint64_t tftp_last_progress;
++extern int tftp_wlan_active;
++extern int tftp_wlan_fw_done;
+ #endif
+diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
+index a160fe0..78efb53 100644
+--- a/phone/wifi/wland.c
++++ b/phone/wifi/wland.c
+@@ -903,10 +903,30 @@ static int net(unsigned secs)
+ 	const char *to_e = getenv("WLAND_RADIO_TIMEOUT_MS");
+ 	uint64_t radio_timeout = to_e ? (uint64_t)atoi(to_e) : 30000;
+ 	uint64_t radio_deadline = link_ms() + radio_timeout;
++	uint64_t tftp_mark = 0;
++	int fw_done = 0;
+ 	int radio_up = 0;
+ 	extern int wland_quiesce;
+ 	while (!secs || link_ms() < end) {
+-		if (!radio_up && (radio_err_fatal || link_ms() >= radio_deadline)) {
++		/* 0015: wlanmdsp.mbn is 3812144 bytes and a single link_poll() can
++		 * serve the whole transfer, so a deadline set at net() start fired
++		 * 33 ms after `tftp: read done` on the device, before wlan_pd could
++		 * report up. Re-arm on real firmware progress, then give the PD one
++		 * more timeout after delivery and ask servreg again. */
++		if (tftp_wlan_active && tftp_last_progress != tftp_mark) {
++			tftp_mark = tftp_last_progress;
++			if (tftp_mark + radio_timeout > radio_deadline)
++				radio_deadline = tftp_mark + radio_timeout;
++		}
++		if (tftp_wlan_fw_done && !fw_done) {
++			fw_done = 1;
++			servreg_rearm();
++			if (link_ms() + radio_timeout > radio_deadline)
++				radio_deadline = link_ms() + radio_timeout;
++			printf("[%6llu] 0015: wlanmdsp.mbn delivered; wlan_pd grace %llu ms, servreg re-check\n",
++			       (unsigned long long)link_ms(), (unsigned long long)radio_timeout);
++		}
++		if (!radio_up && !wlfw_pending() && (radio_err_fatal || link_ms() >= radio_deadline)) {
+ 			printf("[%6llu] 0014: Wi-Fi radio not up within %llu ms%s; deep sleep sleep(60), no doorbells/polling\n",
+ 			       (unsigned long long)link_ms(), (unsigned long long)radio_timeout,
+ 			       radio_err_fatal ? " (ERR-FATAL)" : "");
