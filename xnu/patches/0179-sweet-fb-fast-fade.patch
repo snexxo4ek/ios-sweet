@@ -1,0 +1,268 @@
+From: HakiOS
+Subject: [PATCH 0179] sweet_fb: 4-step display-off fade shared by the copy helpers, clocks kept until black
+
+The display-off animation looked ragged and took about four seconds. It is
+0079's software fade: every vsync while fPowerOff is set, halve every channel
+of the panel (750x1624) and write black on the seventh step. 0176 then drops
+both CPU clusters to 300 MHz and the GPU to level 2 in the same
+RequestPowerChange call, before the first step. The frequency change is NOT
+the cause: this predates 0176; the raggedness is in the pixel loop itself.
+
+What logs/boot_log.txt shows (this log has 0176 active): "SWEET FB: display
+off" at 1445 is followed by four SWEET FPS windows with
+"vsync timer 633/617/598/617 ms longest", then by 16-17 ms ones. The fade is
+paced by the vsync timer, so each step was ~600 ms apart: the tick's own pixel
+loop took that long. The panel is mapped write-combined (Normal non-cacheable,
+MAIR 0x44), where 0079's volatile uint32_t read-modify-write is one bus
+transaction per pixel per step, done on one processor; nothing about the clocks
+fixes that, and 0176 dropping to 300 MHz before the first step only makes it
+worse. The three "swaps" in those windows are backboardd still drawing behind
+the fade.
+
+Changes:
+- sweetfb_fade=N (default 4, 0..8): halve the panel N times and write black on
+  step N+1; 0 puts black at once. Seven steps at 16.7 ms is more than the eye
+  needs, and the same argument holds if a step is still slow.
+- One step writes 16 bytes a load and a store (ldp/stp) instead of one
+  volatile 32-bit pixel, and the black step does not read at all.
+- The step is a SweetCopyJob with a fade flag, handed to copy(): the 0142 copy
+  helpers share it band by band, as they do a frame (one processor did the
+  whole 750x1624 read-modify-write before).
+- 0176's clock drop moves from the RequestPowerChange case to the tick that
+  completes the fade, so the fade itself runs on the 1.7/1.9 GHz clusters. It
+  still happens once, with the panel black, and "on" still restores the clocks
+  before the redraw.
+- present() returns early while fPowerOff: a swap delivered during the fade
+  (backboardd's last frame) used to be copied over the darkened panel.
+
+Log to look for: "SWEET FB: display off: 4 fade steps, then black
+(sweetfb_fade)" at start, then on an off "SWEET FB: display off" and up to
+~100 ms later "SWEET FB: fade done: 4 steps in N ms", followed by
+"SWEET POWER: display off: cpu 8/10 -> 0/0, gpu 6 -> 2". The N is what decides
+whether more is needed (a step should be well under one 16.7 ms frame); if the
+fade is still visible as a wipe, A/B with sweetfb_fade=2 and =0 on the same
+boot. Not built, not device-tested.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d293474..ce12ce5 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -213,6 +213,7 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
+ 	void vsyncRearm(IOTimerEventSource *sender);
++	void fadeStep(bool halve);                       /* 0179 */
+ 	void publishModes(void);
+ 	void publishRefresh(void);
+ 	uint32_t            fRate;              /* 0150: refresh rate told to CoreAnimation, Hz (sweetfb_rate) */
+@@ -250,6 +251,8 @@ public:
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	uint32_t      fFadeSteps;     /* 0179: halvings before black (sweetfb_fade; 0: black at once) */
++	uint64_t      fFadeBegan;     /* 0179: mach time of the off request (the fade line) */
+ 	/* 0097: one line a second from a thread of ours, even if swaps stop (a freeze shows in it) */
+ 	IOLock       *fStatLock;
+ 	uint64_t      fStatWindow;            /* mach time this window began */
+@@ -747,6 +750,16 @@ AppleCLCD::start(IOService *provider)
+ 	fVsync->setTimeoutUS(fVsyncUS);
+ 	IOLog("SWEET FB: vsync %u Hz%s, a frame put on the panel every %u ticks at most (sweetfb_vhz, sweetfb_hz)\n",
+ 	    fVsyncHz, vgrid != 0 ? " on a fixed grid" : "", fFlushTicks);
++	/*
++	 * 0179: boot-arg sweetfb_fade=N: the display-off fade halves every channel N times and writes
++	 * black on step N+1 (default 4: five frames, ~84 ms of ticks); 0 puts black at once.
++	 */
++	fFadeSteps = 4;
++	PE_parse_boot_argn("sweetfb_fade", &fFadeSteps, sizeof(fFadeSteps));
++	if (fFadeSteps > 8) {
++		fFadeSteps = 8;
++	}
++	IOLog("SWEET FB: display off: %u fade steps, then black (sweetfb_fade)\n", fFadeSteps);
+ 
+ 	/* 0097: a thread that says what the display and the GPU did, once a second. */
+ 	fStatWindow = mach_absolute_time();
+@@ -931,19 +944,38 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
+ 	if (fb->fPowerOff) {
+-		/* Fade out: halve every channel each vsync, then black, then idle. */
++		/*
++		 * 0179: fade out: halve every channel each vsync (sweetfb_fade steps, the last one
++		 * writes black), then drop the clocks once. 0079 did seven steps; a full 750x1624
++		 * read-modify-write of the write-combined panel took ~600 ms a step on one processor
++		 * whatever the clocks (it predates 0176), so "display off" was seconds of visible jumps
++		 * (logs/boot_log.txt: "vsync timer 633 ms longest" for four windows after the first off,
++		 * then 16-17 ms again as the fade ended; 0176 dropped to 300 MHz before the first step).
++		 */
+ 		uint32_t step = fb->fFadeStep;
++		uint32_t steps = fb->fFadeSteps;
+ 		bool copying = fb->fPresentBusy;        /* 0145: (not under the presenter's last copy) */
+-		if (step <= 6 && !copying) {
++		if (step <= steps && !copying) {
+ 			fb->fFadeStep = step + 1;
+ 		}
+ 		IOLockUnlock(fb->fLock);
+-		if (step <= 6 && !copying) {
+-			for (uint32_t y = 0; y < fb->fHeight; y++) {
+-				/* 0170: the buffer on screen (fPixels unless a flip moved the scan) */
+-				volatile uint32_t *row = (volatile uint32_t *)(fb->shownPixels() + (uint64_t)y * fb->fRowBytes);
+-				for (uint32_t x = 0; x < fb->fWidth; x++) {
+-					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
++		if (step <= steps && !copying) {
++			fb->fadeStep(step < steps);
++			if (step == steps) {
++				/* 0176: the clocks drop when the panel is black, not as the fade starts */
++				bool stillOff;
++				uint64_t ns = 0;
++				absolutetime_to_nanoseconds(mach_absolute_time() - fb->fFadeBegan, &ns);
++				IOLockLock(fb->fLock);
++				stillOff = fb->fPowerOff;
++				if (!stillOff) {
++					fb->fDirty = true;      /* 0179: turned on during the last step: redraw */
++				}
++				IOLockUnlock(fb->fLock);
++				IOLog("SWEET FB: fade %s: %u steps in %llu ms\n", stillOff ? "done" : "cut short",
++				    steps, ns / 1000000);
++				if (stillOff) {
++					sweet_power_display(false);
+ 				}
+ 			}
+ 		}
+@@ -1069,6 +1101,52 @@ AppleCLCD::vsyncRearm(IOTimerEventSource *sender)
+ 	sender->wakeAtTime(fVsyncDeadline);
+ }
+ 
++/*
++ * 0179: one fade step over rows y0..y1 of the panel, in the buffer on screen (0170). 0079 read and
++ * wrote one volatile uint32_t a pixel; the panel is mapped write-combined (Normal non-cacheable),
++ * where a 4-byte read is its own bus transaction, and the step is now shared out over the copy
++ * helpers (0142) like a frame. 16 bytes a load and a store (ldp/stp) cut the reads four times; the
++ * black step only writes. Both stay inside the row: fRowBytes (3008) and fWidth * 4 (3000) are
++ * multiples of 8.
++ */
++static void
++sweet_fb_fade_rows(uintptr_t base, uint32_t rowBytes, uint32_t bytes, uint32_t y0, uint32_t y1, bool halve)
++{
++	const uint64_t mask = 0x7f7f7f7f7f7f7f7fULL;
++	const uint32_t wide = bytes & ~15u;
++
++	if (base == 0) {
++		return;
++	}
++	for (uint32_t y = y0; y < y1; y++) {
++		uint8_t *row = (uint8_t *)(base + (uint64_t)y * rowBytes);
++		uint32_t off = 0;
++
++		if (!halve) {
++			for (; off < wide; off += 16) {
++				__asm__ volatile ("stp xzr, xzr, [%0]" :: "r"(row + off) : "memory");
++			}
++			for (; off < bytes; off += 8) {
++				__asm__ volatile ("str xzr, [%0]" :: "r"(row + off) : "memory");
++			}
++			continue;
++		}
++		for (; off < wide; off += 16) {
++			uint64_t a, b;
++			__asm__ volatile ("ldp %0, %1, [%2]" : "=&r"(a), "=&r"(b) : "r"(row + off) : "memory");
++			a = (a >> 1) & mask;
++			b = (b >> 1) & mask;
++			__asm__ volatile ("stp %0, %1, [%2]" :: "r"(a), "r"(b), "r"(row + off) : "memory");
++		}
++		for (; off < bytes; off += 8) {
++			uint64_t a;
++			__asm__ volatile ("ldr %0, [%1]" : "=&r"(a) : "r"(row + off) : "memory");
++			a = (a >> 1) & mask;
++			__asm__ volatile ("str %0, [%1]" :: "r"(a), "r"(row + off) : "memory");
++		}
++	}
++}
++
+ void
+ AppleCLCD::addClient(IOMobileFramebufferUserClient *client)
+ {
+@@ -1326,6 +1404,9 @@ struct SweetCopyJob {
+ 	uint64_t  period;               /* mach ticks a scan */
+ 	uint32_t  lines, blank;         /* lines a scan; those before the first row (taken as all blanking) */
+ 	uint32_t  torn;                 /* bands written too late for the next scan (atomic) */
++	/* 0179: a display-off fade step instead of a copy (sweetfb_fade) */
++	bool      fade;                 /* no source: halve the rows, or write black */
++	bool      halve;                /* false: black */
+ };
+ 
+ /*
+@@ -1410,6 +1491,12 @@ sweet_fb_copy_band(SweetCopyJob *job, uint32_t band, uint32_t *lineBuf)
+ 	uintptr_t src = job->srcRows + (uint64_t)y0 * job->srcRowBytes;
+ 	uintptr_t dst = job->dst + (uint64_t)y0 * job->dstRowBytes;
+ 
++	if (job->fade) {
++		/* 0179: one display-off step over these rows: no source, and no wait for the scan */
++		sweet_fb_fade_rows(job->dst, job->dstRowBytes, job->bytes, y0, y1, job->halve);
++		return;
++	}
++
+ 	if (job->scan != 0) {
+ 		/*
+ 		 * 0146: the panel reads this very memory as it scans it (one buffer). Written just behind
+@@ -1570,6 +1657,28 @@ AppleCLCD::copy(SweetCopyJob *job)
+ 	IOLockUnlock(fCopyLock);
+ }
+ 
++/*
++ * 0179: one display-off step, shared out to the copy helpers (0142) like a frame: a 750x1624
++ * read-modify-write took ~600 ms on one processor whatever the clocks, and the vsync tick owns the work loop.
++ */
++void
++AppleCLCD::fadeStep(bool halve)
++{
++	SweetCopyJob job;
++
++	bzero(&job, sizeof(job));
++	job.dst = shownPixels();
++	job.dstRowBytes = fRowBytes;
++	job.bytes = fWidth * 4;
++	job.rows = fHeight;
++	job.bands = (job.rows + SWEET_FB_BAND_ROWS - 1) / SWEET_FB_BAND_ROWS;
++	job.fade = true;
++	job.halve = halve;
++	copy(&job);
++	/* the panel is write-combined memory: push this processor's writes out of its buffers */
++	__asm__ volatile ("dsb st" ::: "memory");
++}
++
+ void
+ AppleCLCD::beamProbeMain(void *self, wait_result_t result __unused)
+ {
+@@ -2181,6 +2290,9 @@ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 
++	if (fPowerOff) {
++		return false;   /* 0179: a swap that arrives while the panel fades or is black must not repaint it */
++	}
+ 	if (shownAgain(rec)) {
+ 		return false;
+ 	}
+@@ -2614,11 +2726,20 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 				fFB->fShownValid = false;       /* 0143: (fading changes the panel) */
++				if (off) {
++					fFB->fFadeBegan = mach_absolute_time();  /* 0179 */
++				}
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+-			/* 0176: off drops the clocks as the 7-step fade starts; on restores them before the redraw */
+-			sweet_power_display(!off);
++			/*
++			 * 0179: on restores the clocks before the redraw; off leaves them to the tick, which
++			 * drops them after it has written black (0176 dropped them as the fade started, and a
++			 * step then took ~600 ms).
++			 */
++			if (!off) {
++				sweet_power_display(true);
++			}
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
