@@ -181,6 +181,55 @@ def wallpaper(root):
     r = subprocess.run([sys.executable, fixes, root, '--only', 'wallpaper'])
     if r.returncode != 0:
         print(f'wallpaper: sweet-root-fixes.py exited {r.returncode}; step skipped')
+    static_wallpaper(root)
+
+
+def static_wallpaper(root):
+    """Fallback: drop a static PNG + Wallpaper.plist into SpringBoard.
+
+    On iOS 16 the home wallpaper is normally provided by PosterBoard +
+    CollectionsPoster; on this port CollectionsPoster only emits a 1x1 surface
+    (see docs/agent-progress/2026-12-06d... and the boot_poster log), so the
+    desktop can stay black even with PosterBoard alive and the Collections
+    layers converted to PNG. This is a best-effort, UNVERIFIED fallback for
+    the case where we cannot make CollectionsPoster render: it does NOT depend
+    on CollectionsPoster. It does NOT produce a .cpbitmap, and it does NOT call
+    +[SBSUIWallpaperService restoreDefaultWallpaper] (that is a SpringBoard
+    runtime call, not a root-FS file); see tools/restore-default-wallpaper.sh.
+    A no-op if no PNG was converted; does not stop other tweaks.
+    """
+    base = os.path.join(root, 'Library/Wallpaper/Collections')
+    pngs = []
+    if os.path.isdir(base):
+        for d, _, files in os.walk(base):
+            pngs += [os.path.join(d, f) for f in files if f.lower().endswith('.png')]
+    sb = os.path.join(root, 'private/var/mobile/Library/SpringBoard')
+    try:
+        os.makedirs(sb, exist_ok=True)
+    except OSError as ex:
+        print(f'static wallpaper: cannot make {sb}: {ex}')
+        return
+    if not pngs:
+        print('static wallpaper: no converted PNG found; skipped')
+        return
+    src = sorted(pngs)[0]
+    dst_png = os.path.join(sb, 'WallpaperStatic.png')
+    try:
+        shutil.copyfile(src, dst_png)
+        os.chmod(dst_png, 0o644)
+    except OSError as ex:
+        print(f'static wallpaper: cannot copy {src}: {ex}')
+        return
+    plist_path = os.path.join(sb, 'Wallpaper.plist')
+    try:
+        with open(plist_path, 'wb') as f:
+            plistlib.dump({'WallpaperStaticPNG': 'WallpaperStatic.png',
+                           'WallpaperType': 'static'}, f)
+    except OSError as ex:
+        print(f'static wallpaper: cannot write {plist_path}: {ex}')
+        return
+    print(f'static wallpaper: {os.path.basename(src)} -> {os.path.relpath(dst_png, root)} + Wallpaper.plist (UNVERIFIED; '
+          'not .cpbitmap; runtime restoreDefaultWallpaper separate)')
 
 
 def main():
