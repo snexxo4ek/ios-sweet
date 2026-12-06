@@ -85,14 +85,16 @@ index 2b7f853..56643c7 100644
  @implementation RedwoodMetalDevice
  
  + (void)load
-@@ -1136,6 +1212,14 @@ + (void)load
+@@ -1136,6 +1212,16 @@ + (void)load
  
  - (instancetype)initWithAcceleratorPort:(io_service_t)port
  {
-+	/* Before anything else, and before [super init]: a refused process gets nil from an
-+	 * object that was only allocated -- no gpu client, no compiler library, no retained
-+	 * port -- and Metal's discovery skips a nil device. */
++	/* A refused process must get nil, but -[_MTLDevice dealloc] releases the three
++	 * dispatch queues that [super init] creates; releasing an object that never ran
++	 * [super init] calls dispatch_release(NULL) and traps. Initialise the base class
++	 * first (it opens no gpu client and retains no port), then refuse. */
 +	if (!rw_process_allowed()) {
++		self = [super init];
 +		[self release];
 +		return nil;
 +	}

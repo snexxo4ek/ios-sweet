@@ -13,9 +13,14 @@ screen (image versions v8-v14 in NOTES.md):
                   panic the system); CommCenter jobs removed (no baseband: it
                   crash-loops and Setup blocks on its CoreTelephony XPC);
                   background daemons that crash-loop while the screen sleeps
-                  (chronod, PosterBoard, analyticsd, ReportCrash) removed, and
-                  the poster / lock-screen widget app extensions unregistered
-                  (AegirPoster, CollectionsPoster, LockScreenPeopleWidget)
+                  (chronod, analyticsd, ReportCrash) removed; the 3D poster and
+                  lock-screen widget app extensions unregistered (AegirPoster,
+                  LockScreenPeopleWidget). PosterBoard and CollectionsPoster
+                  stay: they host/provide the static wallpaper
+  wallpaper       the Collections HEIC layers have no decoder in this userland,
+                  so tools/sweet-root-fixes.py step `wallpaper` makes PNG twins
+                  and repoints main.caml; run from here so one pass yields a
+                  poster
   containers      /private/var/containers/{Bundle,Data/System,Shared/SystemGroup,Temp}
                   (on iOS they live on the data volume)
   migration       LastSystemVersion so DataMigration does not run for an hour
@@ -35,7 +40,7 @@ screen (image versions v8-v14 in NOTES.md):
                   comes from its Hactivation branch, selected by the /chosen
                   security-status properties in tools/mkadt.py
 """
-import glob, os, plistlib, shutil, sys
+import glob, os, plistlib, shutil, subprocess, sys
 
 BUILD, VERSION = '20H392', '16.7.16'
 MOBILE = 501
@@ -64,23 +69,25 @@ def merge_pref(root, name, values):
 
 # Daemons that spin/crash while the display sleeps. They are launchd jobs, so
 # removing the job is enough (same pattern as CommCenter). chronod (ChronoCore,
-# lock-screen widgets), PosterBoard (poster rendering), analyticsd (CoreAnalytics)
-# and ReportCrash all run in the background; on this port they burn a core and
-# crash-loop when the screen is off.
+# lock-screen widgets), analyticsd (CoreAnalytics) and ReportCrash run in the
+# background; on this port they burn a core and crash-loop when the screen is
+# off. PosterBoard is deliberately NOT removed: it hosts the static
+# CollectionsPoster that provides the wallpaper, and logs/boot_log.txt has no
+# CRASH PosterBoard. Re-add it if a future image shows the crash loop.
 DISABLED_DAEMONS = {
     'com.apple.CommCenter',     # no baseband (existing reason)
     'com.apple.chronod',
-    'com.apple.PosterBoard',
     'com.apple.analyticsd',
     'com.apple.ReportCrash',
 }
 
 # App extensions are launched through launchd's AppExtensions table, not through
-# LaunchDaemons, so they need their own entry removed. These are the poster and
-# lock-screen widget providers that crash-loop with PosterBoard/SpringBoard.
+# LaunchDaemons, so they need their own entry removed. AegirPoster is the 3D
+# (Metal) poster and LockScreenPeopleWidget a lock-screen widget provider; both
+# crash-loop with PosterBoard/SpringBoard. CollectionsPoster is the static
+# WallpaperKit poster and stays registered: it is the wallpaper provider.
 DISABLED_EXTENSIONS = {
     '/System/Library/CoreServices/AegirProxyApp.app/PlugIns/AegirPoster.appex',
-    '/System/Library/PrivateFrameworks/WallpaperKit.framework/PlugIns/CollectionsPoster.appex',
     '/Applications/PeopleViewService.app/PlugIns/LockScreenPeopleWidget_iOSExtension.appex',
 }
 
@@ -158,6 +165,24 @@ def audio(root):
         print('StartRecorderServer off', os.path.relpath(conf, root))
 
 
+def wallpaper(root):
+    """Give the Collections poster PNG layers: this userland has no HEIC decoder.
+
+    The conversion and main.caml edit live in tools/sweet-root-fixes.py (step
+    `wallpaper`; needs heif-convert/magick/convert/vips). Run it here so one
+    pass over the root yields a poster; a missing converter is reported and
+    does not stop the rest of the tweaks.
+    """
+    fixes = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sweet-root-fixes.py')
+    if not os.path.exists(fixes):
+        print('wallpaper: tools/sweet-root-fixes.py not found; skipped')
+        return
+    print('wallpaper: tools/sweet-root-fixes.py --only wallpaper')
+    r = subprocess.run([sys.executable, fixes, root, '--only', 'wallpaper'])
+    if r.returncode != 0:
+        print(f'wallpaper: sweet-root-fixes.py exited {r.returncode}; step skipped')
+
+
 def main():
     if len(sys.argv) != 2 or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
         sys.exit(__doc__)
@@ -166,6 +191,7 @@ def main():
     containers(root)
     activation(root)
     audio(root)
+    wallpaper(root)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})
