@@ -1,0 +1,96 @@
+From: HakiOS
+Subject: [PATCH 0026] metal: opt-in skip blur pipelines (sweetmetal_noblur=1)
+
+UNVERIFIED: match blur/Tvrb pipeline labels + shader names and skip draws; no shader rewriting.
+---
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -1103,6 +1103,7 @@
+ 	RedwoodMetalDevice *_owner;
+ 	struct rwa_render *_render;
+ 	struct rwa_render_info _info;
++	BOOL _sweetSkip; /* sweetmetal_noblur=1 + a blur-named pipeline: skip this draw */
+ 	char _passName[48];   /* 0013 passlog: filled only with sweetmetal_passlog=1 */
+ }
+ - (struct rwa_render *)render;
+@@ -4957,6 +4958,35 @@
+ 
+ @end
+ 
++
++/* sweetmetal_noblur=1: skip render pipelines whose label / shader names say
++ * blur. UNVERIFIED + opt-in: no shader is rewritten; a draw on a matching
++ * pipeline is left out. Names to match are measured only as "PBGRABsovXm_Tvrb..."
++ * in CoreAnimation + a generic "blur"; nothing else is invented. */
++static bool
++sweet_noblur(void)
++{
++	char args[1024] = "";
++	size_t size = sizeof(args) - 1;
++
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
++		return false;
++	}
++	args[size] = '\0';
++	return strstr(args, "sweetmetal_noblur=1") != NULL;
++}
++
++static bool
++sweet_blur_text(const char *s)
++{
++	if (s == NULL) {
++		return false;
++	}
++	return strstr(s, "blur") != NULL || strstr(s, "Blur") != NULL ||
++	    strstr(s, "BLUR") != NULL || strstr(s, "Tvrb") != NULL ||
++	    strstr(s, "PBGRABsovXm_Tvrb") != NULL;
++}
++
+ @implementation RedwoodMetalRenderPipeline
+ 
+ - (instancetype)initWithRedwoodDevice:(RedwoodMetalDevice *)device
+@@ -4976,6 +5006,23 @@
+ 	_owner = device;
+ 	_render = render;
+ 	_info = *info;
++	if (sweet_noblur() && descriptor != nil) {
++		NSString *label = nil;
++		NSString *fname = nil;
++		if ([descriptor respondsToSelector:sel_registerName("label")]) {
++			label = [descriptor label];
++		}
++		id fragment = [descriptor fragmentFunction];
++		if (fragment != nil && [fragment respondsToSelector:sel_registerName("name")]) {
++			fname = [fragment name];
++		}
++		_sweetSkip = sweet_blur_text(label != nil ? [label UTF8String] : NULL) ||
++		             sweet_blur_text(fname != nil ? [fname UTF8String] : NULL);
++		if (_sweetSkip) {
++			rw_print("sweetmetal_noblur: skipping blur pipeline %s\n",
++			         label != nil ? [label UTF8String] : "(unlabelled)");
++		}
++	}
+ 	if (rw_passlog_on()) {
+ 		rw_passlog_name(descriptor, _passName);   /* 0013 */
+ 	}
+@@ -5009,6 +5056,7 @@
+ }
+ 
+ - (struct rwa_render *)render { return _render; }
++- (BOOL)sweetSkip      { return _sweetSkip; }
+ - (const char *)passName      { return _passName[0] != '\0' ? _passName : "?"; }
+ - (BOOL)writesDepth           { return _info.fragment_writes_depth != 0; }
+ - (unsigned)vertexStreamMask  { return _info.vertex_stream_mask; }
+@@ -5969,6 +6017,11 @@
+  * mean a struct whose fields mean different things depending on a flag. */
+ - (BOOL)runDraw:(RedwoodMetalWork *)work why:(char *)why size:(size_t)size
+ {
++	if (work->render != nil && [work->render respondsToSelector:sel_registerName("sweetSkip")] &&
++	    [work->render sweetSkip]) {
++		return YES;
++	}
++
+ 	struct rwa_texture *color[8] = { NULL };
+ 	struct rwa_buffer *vertex_buffers[RW_MAX_BUFFERS] = { NULL };
+ 	struct rwa_vertex_stream vertex_streams[RW_MAX_BUFFERS] = { { NULL, 0 } };
