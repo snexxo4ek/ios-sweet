@@ -21,12 +21,16 @@
 #   * This script is a scaffold. It does NOT currently inject or call anything.
 #
 # Runtime injection (NOT wired; reference only, from the 2026-12-04 note):
-#   hakios-ref inject26.c `sb_restore_wallpaper` uses objc_getClass("SBSUIWallpaperService"),
-#   class_getClassMethod, objc_msgSend, `+[SBSUIWallpaperService restoreDefaultWallpaper]`,
-#   `sb_wallpaper=0` off. No inject26.c / dylib-injection harness in this repo.
-#   To enable once a harness exists: load the injector into SpringBoard and call
-#   restoreDefaultWallpaper once SpringBoard is up; verify `SWEET SURF SpringBoard`
-#   gains a fullscreen (not 1x1) wallpaper surface; no XR/CAMetalLayerInvalid.
+#   /home/rukozhop/hakios-ref/userland/userland/src/inject26.c `sb_restore_wallpaper`
+#   uses objc_getClass("SBSUIWallpaperService"), class_getClassMethod, objc_msgSend,
+#   `+[SBSUIWallpaperService restoreDefaultWallpaper]`; `sb_wallpaper=0` off;
+#   `sb_prewarm_done`/`sb_wake_posterboard` (`PRSService prewarmWithCompletion:`)
+#   precede it at +20s/+40s in hakios-ref. No dylib-injection harness in THIS repo.
+#   hakios-ref `components/wallpaper/` `inject_poster.c` can replace Mercury ->
+#   Collections + default wallpaper inside PosterBoard; `inject_wallpaper.m`
+#   rasterizes Collections' CAShapeLayers into a static picture. Build + inject
+#   those out-of-band. Verify `SWEET SURF SpringBoard` fullscreen (not 1x1),
+#   no XR/CAMetalLayerInvalid.
 set -euo pipefail
 
 echo "restore-default-wallpaper: +[SBSUIWallpaperService restoreDefaultWallpaper]" >&2

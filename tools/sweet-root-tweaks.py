@@ -67,6 +67,24 @@ def merge_pref(root, name, values):
     print('pref', name, sorted(values))
 
 
+def clear_pref_keys(root, name, keys, disabled=None):
+    """Remove keys from NAME.plist and set `disabled` (a dict) false/true/value.
+
+    Removing keys is not always safe (a default may still apply); setting them
+    explicitly false is what `merge_pref` does. This removes stale entries AND
+    applies `disabled`. Keys are reported, not claimed effective.
+    """
+    path = os.path.join(root, 'private/var/mobile/Library/Preferences', name + '.plist')
+    data = load(path) if os.path.exists(path) else {}
+    removed = [k for k in keys if k in data]
+    for k in keys:
+        data.pop(k, None)
+    if disabled:
+        data.update(disabled)
+    save(path, data, MOBILE, MOBILE, 0o600)
+    print('pref', name, 'cleared', sorted(removed), 'set', sorted(disabled or {}))
+
+
 # Daemons that spin/crash while the display sleeps. They are launchd jobs, so
 # removing the job is enough (same pattern as CommCenter). chronod (ChronoCore,
 # lock-screen widgets), analyticsd (CoreAnalytics) and ReportCrash run in the
@@ -196,6 +214,9 @@ def static_wallpaper(root):
     on CollectionsPoster. It does NOT produce a .cpbitmap, and it does NOT call
     +[SBSUIWallpaperService restoreDefaultWallpaper] (that is a SpringBoard
     runtime call, not a root-FS file); see tools/restore-default-wallpaper.sh.
+    hakios-ref (not in this repo; /home/rukozhop/hakios-ref) has
+    userland/userland/src/inject26.c sb_restore_wallpaper + components/wallpaper/
+    inject_poster.c + inject_wallpaper.m; not built here.
     A no-op if no PNG was converted; does not stop other tweaks.
     """
     base = os.path.join(root, 'Library/Wallpaper/Collections')
@@ -248,6 +269,60 @@ def main():
         'BKNoWatchdogs': True,
         'FBLaunchWatchdogExceptions': {'com.apple.purplebuddy': 100.0},
         'MCForceShowCloudConfigurationUI': False})
+    # --- Faster UI + less blur (UNVERIFIED keys) ---------------------------
+    # Goal: stop heavy blur shaders on app open + home. On iOS the single
+    # documented user switch is Accessibility Reduce Transparency; SpringBoard
+    # reads `accessibilityReduceTransparency`, which libAccessibility backs
+    # (UIAccessibilityIsReduceTransparencyEnabled). We set the known
+    # `ReduceTransparencyEnabled` in com.apple.Accessibility, mirror the
+    # `ReduceTransparency` name, and set conservative SpringBoard aliases. Not
+    # every key is proven to exist; unknown keys are inert. We can't rebuild
+    # blur shaders, and can't prove `blur` itself is disabled; this only
+    # toggles preference gates where iOS has them. Because blur is suspected on
+    # app-open + home but rendering still runs on this port, this may not remove
+    # all shader cost. Not device-verified.
+    merge_pref(root, 'com.apple.Accessibility', {
+        'ReduceTransparencyEnabled': True,
+        'ReduceTransparency': True,
+        'ReduceMotionEnabled': True})       # fewer animation shaders, harmless if unused
+    merge_pref(root, 'com.apple.springboard', {
+        'SBDisableBlur': True,
+        'SBDisableBlurFolders': True,
+        'SBDisableFolderBlur': True,
+        'SBDisableBlurWallpaper': True,
+        'SBDisableWallpaperBlur': True,
+        'SBDisableBlurOnAppOpen': True,
+        'SBDisableBlurInFolders': True,
+        'SBFolderBlur': False,
+        'SBWallpaperBlur': False})
+    # --- Remove red rdar / InternalUI status-bar bar -----------------------
+    # iOS prints a debug status bar with `😳 rdar:...` when a build flag or
+    # pref exposes InternalUI. Known UIKit key `UIStatusBarShowBuildVersion`
+    # prints build version in the status bar; `SBShowRdarStatusBar`,
+    # `AppleInternal` are the requested checks. We both REMOVE stale keys and
+    # write NO/false, in SpringBoard + GlobalPreferences (+ com.apple.UIKit /
+    # com.apple.springboard). Unknown keys are inert; we can't find an rdar
+    # string in the shared cache to confirm which key this build reads. Not
+    # device-verified.
+    SB_RDAR_KEYS = ['SBShowRdarStatusBar', 'AppleInternal', 'UIStatusBarShowBuildVersion',
+                    'SBShowBuildVersion', 'ShowBuildVersion', 'UIStatusBarShowRdar',
+                    'SBStatusBarShowRdar', 'SBInternalUI', 'InternalUI']
+    SB_RDAR_DISABLED = {k: False for k in SB_RDAR_KEYS}
+    clear_pref_keys(root, 'com.apple.springboard', SB_RDAR_KEYS, SB_RDAR_DISABLED)
+    clear_pref_keys(root, 'com.apple.springboard', ['AppleInternalUI', 'SBShowRdar', 'ShowRdarStatusBar'])
+    clear_pref_keys(root, '.GlobalPreferences', SB_RDAR_KEYS, SB_RDAR_DISABLED)
+    merge_pref(root, 'com.apple.UIKit', {'UIStatusBarShowBuildVersion': False})
+    merge_pref(root, 'GlobalPreferences', {k: False for k in SB_RDAR_KEYS})
+    # --- Idle auto-off (UNVERIFIED key names; does not implement idle) ------
+    # We can't prove idle-timer isn't holding `PreventUserIdleDisplaySleep`
+    # (no log lines; `SWEET Sandbox`, not IOKit assertion dumps). Set iOS
+    # auto-lock idle keys to 30 s as a hint; actual auto-dim/off still needs a
+    # device `ioreg -n IOPMrootDomain` + idle-event trace. NOT added: kernel
+    # idle watchdog (activity tracking not proven) or PSCI CPU_OFF.
+    merge_pref(root, 'com.apple.springboard', {
+        'AutoLockTime': 30, 'AutoLockType': 0,
+        'SBIdleTimeBeforeDimming': 30, 'SBIdleTimeBeforeAutoLock': 30,
+        'SBIdleTime': 30, 'SBDimTime': 30, 'ScreenAutoLockTime': 30})
     # metal 0025. QuartzCore reads these from its own domain in every process that links
     # it; 0186r wrote CA keys into com.apple.backboardd only, where nothing reads them. The
     # two names asked for are DeepFramebuffer/WideColor; the long spelling of the first is
