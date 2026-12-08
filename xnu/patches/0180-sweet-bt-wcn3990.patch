@@ -1,0 +1,2482 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index afd79f4..a6d2423 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,8 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
++bsd/dev/sweet_bt.c			standard
++bsd/dev/sweet_bt_host.c		standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/sweet_bt.c b/bsd/dev/sweet_bt.c
+new file mode 100644
+index 0000000..50fba3a
+--- /dev/null
++++ b/bsd/dev/sweet_bt.c
+@@ -0,0 +1,1025 @@
++/*
++ * Qualcomm Bluetooth on a QUP GENI UART: a WCN3990 on sweet (k6a, SM7150), SE3 at 0x88c000, pins GPIO38-41,
++ * power from the shared WCN3990 rails (PM6150/PM6150L ldoa10 + ldoc1/ldoc2/ldoc10), power-on pulse, H4 identification
++ * and, a level further, the controller handed to Darwin (bsd/dev/sweet_bt_host.c: bluetoothd's service, nodes, Skywalk
++ * channel and kernel control), H4 packets either way through the UART. Before it is handed over it is given its
++ * firmware, the patch to its ROM and its configuration, read in-kernel from the root filesystem after root mount;
++ * without it it runs what its ROM has (sweetbt_fw=0).
++ *
++ * Boot args:
++ *   sweetbt=-1   read and log only; sweetbt=1 power, UART and HCI identification; sweetbt=2 then firmware + Darwin;
++ *   sweetbt=0 / absent  off.
++ *   sweetbt_fw=0            sweetbt=2 without the firmware files (the controller runs its ROM)
++ *   sweetbt_quirks=BITS    sweet_bt_host.c (default BT_Q_DEFAULT)
++ *   sweetbt_fwdir=DIR      directory in the root filesystem (default /private/var/local/fw/bt)
++ *   sweetbt_rampatch=NAME  patch file name, instead of crbtfw21.tlv / crbtfw20.tlv / crbtfw11.tlv
++ *   sweetbt_nvm=NAME       configuration file name, instead of crnv21.bin / crnv20.bin / crnv11.bin
++ *
++ * Register layouts and HCI framing: Linux drivers/tty/serial/qcom_geni_serial.c, drivers/soc/qcom/qcom-geni-se.c,
++ * drivers/bluetooth/btqca.{c,h}, drivers/bluetooth/hci_qca.c; SM7150 clocks/pins: Linux
++ * drivers/clk/qcom/gcc-sm7150.c, drivers/pinctrl/qcom/pinctrl-sm7150.c; wiring from dtb/sweet_k6a.dts.
++ * H4 helpers: sweet_bt_hci.h; TLV patch format + segments: sweet_bt_qca.h; queue + host side: sweet_bt_host.c.
++ *
++ * Ported from HakiOS (hakios-xnu-kernel 62e09f850f1f, drivers/board/bt_uart.c, APSL-2.0); see sweet_bt_hci.h for the
++ * upstreams named there. HakiOS's BT_EN SPMI sequence, RPMh rail votes and clock restore are replaced: sweet has no
++ * BT_EN GPIO; sweet_rpmh_bt_rails_on() votes the shared rails (nothing is voted off, Wi-Fi shares them); QUP clock
++ * votes are left standing.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/vnode.h>
++#include <sys/vnode_if.h>
++#include <sys/vnode_internal.h>
++#include <sys/vfs_context.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++#include "sweet_bt.h"
++#include "sweet_bt_hci.h"
++#include "sweet_bt_qca.h"
++
++extern kern_return_t thread_terminate(thread_t);        /* Mach MIG declaration is not included by BSD's exported thread.h */
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);   /* not in every exported header; sweet_touch declares it too */
++extern int sweet_rpmh_bt_rails_on(void);                /* bsd/dev/sweet_rpmh.c */
++
++#define BTSAY(...) printf("SWEET BT: " __VA_ARGS__)
++
++/* ---- what the phone has (dtb/sweet_k6a.dts, mainline sm7150 verified) --------------------------------------- */
++
++#define BT_SE_PA        0x0088c000u     /* qupv3_se3, QUP wrapper0 SE3 */
++#define BT_SE_SIZE      0x4000u
++#define BT_WRAPPER_PA   0x008c0000u     /* qupv3_id_0 */
++#define BT_WRAPPER_SIZE 0x1000u
++#define BT_GCC_PA       0x00100000u
++#define BT_GCC_SIZE     0x60000u
++#define BT_TLMM_SOUTH_PA 0x03d00000u    /* TLMM south; GPIO38-41 */
++#define BT_TLMM_SOUTH_SIZE 0x300000u
++#define BT_TLMM_NORTH_PA 0x03900000u    /* TLMM north; GPIO73 SW_CTRL */
++#define BT_TLMM_NORTH_SIZE 0x300000u
++#define BT_TLMM_PIN(n)  ((uint32_t)(n) * 0x1000u)
++#define BT_PIN_CTS      38u             /* qup03 */
++#define BT_PIN_RTS      39u
++#define BT_PIN_TX       40u
++#define BT_PIN_RX       41u
++#define BT_PIN_MUX      1u              /* qup03, not 2 */
++#define BT_PIN_SW_CTRL  73u             /* SW_CTRL in, always-on; read only */
++#define BT_BAUD         115200u
++
++/* GCC wrap0 shared + SE3 (gcc-sm7150.c); RCG = gcc_qupv3_wrap0_s3_clk_src at 0x173c4 */
++#define BT_GCC_VOTE     0x5200cu
++#define BT_VOTE_BITS    ((1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 13))   /* m_ahb s_ahb core core_2x s3 */
++#define BT_HALT_M_AHB   0x17004u
++#define BT_HALT_S_AHB   0x17008u
++#define BT_HALT_CORE    0x1700cu
++#define BT_HALT_CORE_2X 0x17014u
++#define BT_HALT_S3      0x173c0u
++#define BT_RCG          0x173c4u
++#define BT_RCG_SOURCE   6u              /* GPLL0_OUT_EVEN 300 MHz */
++#define BT_SE_SOURCE_HZ 7372800u        /* 300e6 * 384/15625 */
++#define BT_FW_DIR_DEFAULT "/private/var/local/fw/bt"
++
++/* GENI serial engine registers (Linux qcom_geni_serial.c; reference port bt_uart.c) */
++#define SE(r)           (se + (r))
++#define START           (1u << 27)
++#define M_DONE          1u
++#define M_ERRORS        0x3300002eu     /* command failure, overrun, illegal command, command abort */
++#define M_CANCELLED     (1u << 4)
++#define M_ABORTED       (1u << 5)
++#define S_ERRORS        0x3300002eu
++#define M_CMD0          0x600u
++#define M_CMD_CTRL      0x604u          /* cancel (bit 2), abort (bit 1) */
++#define M_IRQ_EN        0x614u
++#define M_IRQ_STATUS    0x610u
++#define M_IRQ_CLEAR     0x618u
++#define S_CMD0          0x630u          /* UART_START_READ */
++#define SE_FW_REV_RO    0x68u
++#define SE_STATUS       0x40u
++#define SE_MCLK         0x48u
++#define SE_MCLK_CFG     0x4cu
++#define S_CMD_CTRL      0x634u          /* cancel (bit 2) */
++#define S_IRQ_EN        0x644u
++#define S_IRQ_STATUS    0x640u
++#define S_IRQ_CLEAR     0x648u
++#define TX_LEN          0x270u
++#define TX_FIFO         0x700u
++#define TX_FIFO_STS     0x800u
++#define RX_FIFO         0x780u
++#define RX_FIFO_STS     0x804u
++
++static vm_offset_t se, gcc, tlmm_south, tlmm_north, wrapper;
++static bool tx_lost;
++
++/* ---- MMIO + time -------------------------------------------------------------------------------------------- */
++
++static uint32_t
++rd(vm_offset_t address)
++{
++	uint32_t v = *(volatile uint32_t *)address;
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++wr(vm_offset_t address, uint32_t value)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)address = value;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static uint64_t
++sweet_bt_now_us(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000;
++}
++
++static void
++sleep_us(uint32_t us)
++{
++	delay((int)us);
++}
++
++static void
++sleep_ms(uint32_t ms)
++{
++	delay((int)ms * 1000);
++}
++
++/* ---- power -------------------------------------------------------------------------------------------------- */
++
++static bool
++power_on(void)
++{
++	int error = sweet_rpmh_bt_rails_on();
++
++	if (error != 0) {
++		BTSAY("rails: sweet_rpmh_bt_rails_on failed (%d)\n", error);
++		return false;
++	}
++	sleep_ms(5);
++
++	/* SW_CTRL (GPIO73, north): an output of the WCN3990 PMU, read only. */
++	{
++		uint32_t pin = BT_PIN_SW_CTRL;
++		uint32_t off = BT_TLMM_PIN(pin);
++		uint32_t cfg = rd(tlmm_north + off);
++
++		BTSAY("sw-ctrl GPIO%u mux %u pull %u level %u\n", pin, (cfg >> 2) & 0xfu, cfg & 3u,
++		    rd(tlmm_north + off + 4u) & 1u);
++	}
++	for (unsigned i = 0; i < 200; i++) {    /* 200 ms maximum */
++		if (rd(tlmm_north + BT_TLMM_PIN(BT_PIN_SW_CTRL) + 4u) & 1u) {
++			break;
++		}
++		sleep_ms(1);
++	}
++	BTSAY("sw-ctrl %s after wait\n", (rd(tlmm_north + BT_TLMM_PIN(BT_PIN_SW_CTRL) + 4u) & 1u) ? "high" : "low");
++	sleep_ms(100);
++	return true;
++}
++
++/* ---- clocks ------------------------------------------------------------------------------------------------- */
++
++static bool
++wait_clear(vm_offset_t address, uint32_t mask, unsigned tries)
++{
++	for (unsigned i = 0; i < tries; i++) {
++		if (!(rd(address) & mask)) {
++			return true;
++		}
++		sleep_us(10);
++	}
++	return false;
++}
++
++static bool
++clocks_on(void)
++{
++	uint32_t mask = BT_VOTE_BITS;
++
++	wr(gcc + BT_GCC_VOTE, rd(gcc + BT_GCC_VOTE) | mask);
++
++	if (!wait_clear(gcc + BT_HALT_M_AHB, 1u << 31, 1000)) {
++		BTSAY("GCC m_ahb stays off\n");
++		return false;
++	}
++	if (!wait_clear(gcc + BT_HALT_S_AHB, 1u << 31, 1000)) {
++		BTSAY("GCC s_ahb stays off\n");
++		return false;
++	}
++	if (!wait_clear(gcc + BT_HALT_CORE, 1u << 31, 1000)) {
++		BTSAY("GCC core stays off\n");
++		return false;
++	}
++	if (!wait_clear(gcc + BT_HALT_CORE_2X, 1u << 31, 1000)) {
++		BTSAY("GCC core_2x stays off\n");
++		return false;
++	}
++	if (!wait_clear(gcc + BT_HALT_S3, 1u << 31, 1000)) {
++		BTSAY("GCC s3 stays off\n");
++		return false;
++	}
++	if (!wait_clear(gcc + BT_RCG, 1, 500)) {
++		BTSAY("RCG already busy\n");
++		return false;
++	}
++
++#define RCG(r)  (gcc + BT_RCG + (r))
++	/* 300 MHz * 384/15625 = 7,372,800 Hz, HID=1 (undivided), dual-edge MND. */
++	wr(RCG(8), 384);
++	wr(RCG(12), (~(15625u - 384)) & 0xffff);
++	wr(RCG(16), (~15625u) & 0xffff);
++	wr(RCG(4), 1 | (BT_RCG_SOURCE << 8) | (2 << 12));
++	wr(RCG(0), rd(RCG(0)) | 1);
++	if (!wait_clear(RCG(0), 1, 500)) {
++		BTSAY("RCG update timed out\n");
++		return false;
++	}
++#undef RCG
++	BTSAY("GCC clocks on, SE source %u Hz\n", BT_SE_SOURCE_HZ);
++	return true;
++}
++
++/* ---- pins --------------------------------------------------------------------------------------------------- */
++
++static void
++pin_mux(unsigned pin, unsigned pull, unsigned mux)
++{
++	uint32_t off = BT_TLMM_PIN(pin);
++	uint32_t cfg = rd(tlmm_south + off);
++
++	cfg &= ~(0x3u | (0xfu << 2) | (0x7u << 6));   /* clear pull + mux + drive, keep OE/input */
++	cfg |= pull | (mux << 2);
++	wr(tlmm_south + off, cfg);
++}
++
++/* ---- UART --------------------------------------------------------------------------------------------------- */
++
++static bool
++engine_ready(void)
++{
++	uint32_t revision = rd(SE(SE_FW_REV_RO));
++
++	BTSAY("GENI_FW_REVISION_RO %#x (protocol %u), QUP HW version %#x\n",
++	    revision, (revision >> 8) & 0xff, rd(wrapper + 4));
++	if (((revision >> 8) & 0xff) != 2) {
++		BTSAY("SE protocol is not UART (2); stopping\n");
++		return false;
++	}
++	if ((rd(SE(SE_STATUS)) & 0x1001) || (rd(SE(0x64)) & 1) || (rd(SE(TX_FIFO_STS)) & 0xfffffff)) {
++		BTSAY("SE busy, TX FIFO not empty or FIFO interface disabled; stopping\n");
++		return false;
++	}
++	return true;
++}
++
++static bool
++uart_init(unsigned sampling, bool flow)
++{
++	uint32_t depth = (rd(SE(0xe24)) >> 16) & 0x3f;
++	unsigned div = BT_SE_SOURCE_HZ / (BT_BAUD * sampling);
++
++	if (depth < 4 || ((rd(SE(0xe24)) >> 24) & 0x3f) != 32) {
++		BTSAY("unsupported TX FIFO geometry %#x\n", rd(SE(0xe24)));
++		return false;
++	}
++	uint32_t rx_depth = (rd(SE(0xe28)) >> 16) & 0x3f;
++
++	if (rx_depth < 4) {
++		BTSAY("unsupported RX FIFO geometry\n");
++		return false;
++	}
++
++	/* pins: CTS+RX+RTS+TX = qup03; CTS/RX no pull, RTS pull down, TX pull up; drive-strength 2 mA */
++	pin_mux(BT_PIN_CTS, 0, BT_PIN_MUX);
++	pin_mux(BT_PIN_RX, 0, BT_PIN_MUX);
++	pin_mux(BT_PIN_RTS, 1, BT_PIN_MUX);    /* pull down */
++	pin_mux(BT_PIN_TX, 3, BT_PIN_MUX);     /* pull up */
++
++	wr(SE(0xe18), 0);                 /* GSI events off, FIFO mode */
++	wr(SE(M_IRQ_CLEAR), 0xffffffff);
++	wr(SE(S_IRQ_CLEAR), 0xffffffff);
++	wr(SE(0xc44), 0xffffffff);
++	wr(SE(0xd44), 0xffffffff);
++	wr(SE(0x28), rd(SE(0x28)) | 0x7f);
++	wr(SE(0xe30), rd(SE(0xe30)) | 0xf);
++	wr(SE(0x24), 0x7f);
++	wr(SE(0x20), 1);
++	wr(SE(0x258), rd(SE(0x258)) & ~1u);
++	wr(SE(0x810), rx_depth - 3);
++	wr(SE(0x814), rx_depth - 2);
++	wr(SE(0x80c), 0);                 /* TX watermark */
++	wr(SE(0xe1c), 0xf);
++	wr(SE(M_IRQ_EN), 0x7fc0007f);
++	wr(SE(S_IRQ_EN), 0x7fc0007f);
++	wr(SE(0x22c), 0);
++	wr(SE(0x25c), flow ? 0 : 2);      /* UART_CTS_MASK clear: hardware flow control; set: CTS ignored */
++	wr(SE(0x268), 8);
++	wr(SE(0x26c), 0);
++	wr(SE(0x280), 0);
++	wr(SE(0x28c), 8);
++	wr(SE(0x294), 160);
++	wr(SE(0x2a4), 0);
++	wr(SE(0x2a8), 0);
++	wr(SE(0x2ac), 0);
++	/* Linux packing: start bits 7,15,23,31; direction=0, length=7, stop on entry 3. */
++	wr(SE(0x260), 0x0007b8ee);
++	wr(SE(0x264), 0x000fbeee);
++	wr(SE(0x284), 0x0007b8ee);
++	wr(SE(0x288), 0x000fbeee);
++	wr(SE(0x254), 0);
++	wr(SE(0x7c), 0);
++	wr(SE(SE_MCLK), (div << 4) | 1);
++	wr(SE(SE_MCLK_CFG), (div << 4) | 1);
++	wr(SE(S_CMD0), START);            /* UART_START_READ, once for both commands */
++	BTSAY("UART %u 8N1, %s, sampling %u divider %u, RX started\n", BT_BAUD, flow ? "CTS/RTS" : "no flow control",
++	    sampling, div);
++	return true;
++}
++
++/*
++ * A transmit that went wrong part way (the FIFO stayed full, an error, no done): the engine's command cancelled, or
++ * aborted when it will not cancel, and its interrupts taken, so that the next command starts on an engine at rest --
++ * not on one still busy with this one, whose words would go out as the rest of it. false.
++ */
++static bool
++transmit_failed(void)
++{
++	wr(SE(M_CMD_CTRL), 1u << 2);                 /* cancel */
++	for (unsigned i = 0; i < 100 && !(rd(SE(M_IRQ_STATUS)) & M_CANCELLED); i++) {
++		sleep_us(10);
++	}
++	if (!(rd(SE(M_IRQ_STATUS)) & M_CANCELLED)) {
++		wr(SE(M_CMD_CTRL), 1u << 1);         /* abort */
++		for (unsigned i = 0; i < 100 && !(rd(SE(M_IRQ_STATUS)) & M_ABORTED); i++) {
++			sleep_us(10);
++		}
++	}
++	wr(SE(M_IRQ_CLEAR), 0xffffffff);
++	return false;
++}
++
++static bool
++transmit(const uint8_t *bytes, unsigned length)
++{
++	uint32_t depth = (rd(SE(0xe24)) >> 16) & 0x3f;  /* (at least four words: uart_init() refused fewer) */
++
++	wr(SE(M_IRQ_CLEAR), 0xffffffff);
++	wr(SE(TX_LEN), length);
++	wr(SE(M_CMD0), START);
++	/* A word at a time, each once the FIFO has room for it: a packet of Darwin's is longer than the FIFO. */
++	for (unsigned i = 0; i < length; i += 4) {
++		uint32_t word = 0;
++
++		for (unsigned j = 0; j < 4 && i + j < length; j++) {
++			word |= (uint32_t)bytes[i + j] << (8 * j);
++		}
++		for (unsigned tries = 0; (rd(SE(TX_FIFO_STS)) & 0xfffffff) >= depth; tries++) {
++			if (tries >= 1000) {
++				BTSAY("TX FIFO stays full\n");
++				return transmit_failed();
++			}
++			sleep_us(100);
++		}
++		wr(SE(TX_FIFO), word);
++	}
++	/* (at 115200 baud a byte takes 87 us: the longest packet's last word leaves in about 90 ms) */
++	for (unsigned i = 0; i < 1000 + length; i++) {
++		uint32_t status = rd(SE(M_IRQ_STATUS));
++
++		if (status & M_ERRORS) {
++			BTSAY("TX error %#x\n", status);
++			return transmit_failed();
++		}
++		if (status & M_DONE) {
++			wr(SE(M_IRQ_CLEAR), status);
++			return true;
++		}
++		sleep_us(100);
++	}
++	BTSAY("TX timed out\n");
++	return transmit_failed();
++}
++
++/* Keep unused bytes of a FIFO word, including when two H4 events share that word. */
++static uint32_t rx_word;
++static unsigned rx_left;
++
++/*
++ * A byte from the controller: one the FIFO's last word still holds whatever the time, else one that comes before
++ * DEADLINE. (The deadline is the wait's measure; tries left are a backstop for a clock that does not move.)
++ */
++static bool
++receive_byte(uint8_t *byte, uint64_t deadline)
++{
++	static unsigned said;
++
++	for (unsigned tries = 0; tries < 1000000; tries++) {
++		uint32_t irq;
++
++		if (rx_left) {
++			*byte = (uint8_t)rx_word;
++			rx_word >>= 8;
++			rx_left--;
++			return true;
++		}
++		irq = rd(SE(S_IRQ_STATUS));
++
++		if (irq) {
++			wr(SE(S_IRQ_CLEAR), irq);
++			if (irq & S_ERRORS) {
++				BTSAY("RX error %#x\n", irq);
++				return false;
++			}
++		}
++		if (!rx_left) {
++			uint32_t status = rd(SE(RX_FIFO_STS)), words = status & 0x1ffffff;
++
++			if (words) {
++				rx_left = 4;
++				if (words == 1 && (status & (1u << 31))) {
++					unsigned valid = (status >> 28) & 7;
++
++					if (valid > 4) {
++						/* (taken out all the same: left in the FIFO, it would stop every read after it) */
++						(void)rd(SE(RX_FIFO));
++						rx_left = 0;
++						if (said++ < 4) {
++							BTSAY("the RX FIFO's last word said to hold %u bytes of 4: thrown away\n", valid);
++						}
++						continue;
++					}
++					rx_left = valid ? valid : 4;
++				}
++				rx_word = rd(SE(RX_FIFO));
++				continue;
++			}
++		}
++		if (sweet_bt_now_us() >= deadline) {
++			return false;
++		}
++		sleep_us(100);
++	}
++	return false;
++}
++
++/* What the engine and its lines say, for a log read afterwards. */
++static void
++uart_state(const char *when)
++{
++	BTSAY("%s: M_IRQ %#x S_IRQ %#x TX FIFO %#x RX FIFO %#x status %#x\n", when, rd(SE(M_IRQ_STATUS)), rd(SE(S_IRQ_STATUS)),
++	    rd(SE(TX_FIFO_STS)), rd(SE(RX_FIFO_STS)), rd(SE(SE_STATUS)));
++}
++
++/* Stop the read command and empty the receive FIFO, so the next configuration starts clean. */
++static void
++uart_stop_rx(void)
++{
++	wr(SE(S_CMD_CTRL), 1u << 2);         /* cancel */
++	sleep_us(2000);
++	for (unsigned i = 0; i < 64 && (rd(SE(RX_FIFO_STS)) & 0x1ffffff); i++) {
++		(void)rd(SE(RX_FIFO));
++	}
++	wr(SE(S_IRQ_CLEAR), 0xffffffff);
++	rx_word = 0;
++	rx_left = 0;
++}
++
++/* The engine's own loopback (TX to RX, RFR to CTS): whether sending and receiving work at all. */
++static void
++uart_loopback(void)
++{
++	static const uint8_t probe[] = { 0x55, 0xa5, 0x0f, 0xf0, 0x3c };
++	uint8_t back[sizeof(probe)];
++	uint64_t deadline;
++	unsigned got = 0;
++
++	wr(SE(0x22c), 3);
++	sleep_us(1000);
++	if (transmit(probe, sizeof(probe))) {
++		deadline = sweet_bt_now_us() + 100000;
++		while (got < sizeof(probe) && receive_byte(&back[got], deadline)) {
++			got++;
++		}
++	}
++	wr(SE(0x22c), 0);
++	/* (said, and nothing more: the controller may answer whatever the engine's own loop gave back) */
++	BTSAY("loopback: %u of %u bytes back%s\n", got, (unsigned)sizeof(probe),
++	    got == sizeof(probe) && !memcmp(back, probe, sizeof(probe)) ? ", the same" : "");
++	uart_stop_rx();
++	wr(SE(S_CMD0), START);
++}
++
++static uint32_t
++little32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static bool
++version_event(const uint8_t *event, unsigned length)
++{
++	unsigned offset;
++
++	/* btqca EDL response: command response 0, patch/app version response 0x19/2. */
++	if (length >= 5 && event[1] == 0xff && event[3] == 0 && (event[4] == 2 || event[4] == 0x19)) {
++		offset = 5;
++	} else if (length >= 7 && event[1] == 0x0e && event[4] == 0 && event[5] == 0xfc && event[6] == 0) {
++		/* Modern command-complete response: status followed by qca_btsoc_version. */
++		offset = 7;
++	} else {
++		return false;
++	}
++	if (length < offset + 12) {
++		BTSAY("version response too short (%u bytes)\n", length);
++		return false;
++	}
++	{
++		const uint8_t *p = event + offset;
++
++		BTSAY("product id %#x, patch version %#x, ROM version %#x, SoC id %#x\n",
++		    little32(p), p[4] | p[5] << 8, p[6] | p[7] << 8, little32(p + 8));
++	}
++	return true;
++}
++
++/* One H4 event from the controller by DEADLINE, into EVENT (258 bytes), logged when SAID: its length; 0 when none
++ * came in time; -1 when what came is not an event. */
++static int
++receive_event(uint8_t *event, uint64_t deadline, bool said)
++{
++	unsigned length = 3;
++
++	for (unsigned i = 0; i < length; i++) {
++		if (!receive_byte(&event[i], deadline)) {
++			return 0;
++		}
++		if (i == 0 && event[0] != 4) {
++			BTSAY("unexpected H4 packet type %#x\n", event[0]);
++			return -1;
++		}
++		if (i == 2) {
++			length += event[2];
++		}
++	}
++	/* Log bounded chunks so neither log's line buffer can truncate an event. */
++	for (unsigned i = 0; said && i < length; i += 16) {
++		char line[16 * 3 + 1];
++		unsigned at = 0;
++
++		for (unsigned j = i; j < length && j < i + 16; j++) {
++			at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", event[j]);
++		}
++		BTSAY("H4 event +%u: %s\n", i, line);
++	}
++	return (int)length;
++}
++
++static bool
++wait_event(bool version)
++{
++	uint8_t event[258];
++	uint64_t deadline = sweet_bt_now_us() + 500000;
++	static const uint8_t reset[] = { 4, 0x0e, 4, 1, 3, 0x0c, 0 };
++
++	/* A peer flooding unrelated events cannot extend the deadline or the event budget. */
++	for (unsigned n = 0; n < 32; n++) {
++		int length = receive_event(event, deadline, true);
++
++		if (length < 0) {
++			return false;
++		}
++		if (length == 0) {
++			break;
++		}
++		if (version ? version_event(event, (unsigned)length) : ((unsigned)length == sizeof(reset) && !memcmp(event, reset, sizeof(reset)))) {
++			return true;
++		}
++	}
++	BTSAY("%s response timed out (500 ms/event budget)\n", version ? "getver" : "reset");
++	return false;
++}
++
++/* ---- the firmware: the patch to the controller's ROM and its configuration (sweet_bt_qca.h) ----------------- */
++
++/* The controller's answer to segment NUMBER: true when it took it. Other events before it are passed over (at most
++ * 16, within 2 s: a segment of the patch is written into the controller's RAM before it answers). */
++static bool
++wait_segment(uint32_t number)
++{
++	uint8_t event[258];
++	uint64_t deadline = sweet_bt_now_us() + 2000000;
++
++	for (unsigned n = 0; n < 16; n++) {
++		int length = receive_event(event, deadline, false), answer;
++
++		if (length <= 0) {
++			break;
++		}
++		if ((answer = bt_qca_segment_answer(event, (unsigned)length)) != 0) {
++			if (answer < 0) {
++				BTSAY("segment %u refused (status %#x)\n", number, event[1] == 0xff ? event[5] : event[6]);
++			}
++			return answer > 0;
++		}
++	}
++	BTSAY("segment %u: no answer within 2 s\n", number);
++	return false;
++}
++
++/* Directory in the root filesystem the firmware files are read from (sweetbt_fwdir=) */
++static const char *
++fw_dir(void)
++{
++	static char dir[128];
++
++	if (dir[0] == '\0') {
++		if (!PE_parse_boot_argn("sweetbt_fwdir", dir, sizeof(dir)) || dir[0] == '\0') {
++			strlcpy(dir, BT_FW_DIR_DEFAULT, sizeof(dir));
++		}
++	}
++	return dir;
++}
++
++/* A file NAME in the firmware directory read whole into a fresh buffer; false when it cannot be read */
++static bool
++fw_read(const char *name, uint8_t **data_out, uint32_t *size_out)
++{
++	char path[192];
++	vnode_t vp = NULL;
++	vfs_context_t ctx = vfs_context_kernel();
++	kauth_cred_t kerncred;
++	proc_t p;
++	off_t fsize = 0;
++	uint8_t *data = NULL;
++	int resid = 0;
++	int error;
++	bool opened = false;
++	bool ok = false;
++
++	if (name == NULL || name[0] == '\0' || strchr(name, '/') != NULL || !strcmp(name, "..")) {
++		return false;
++	}
++	if (snprintf(path, sizeof(path), "%s/%s", fw_dir(), name) >= (int)sizeof(path)) {
++		BTSAY("firmware path too long\n");
++		return false;
++	}
++	kerncred = vfs_context_ucred(ctx);
++	p = vfs_context_proc(ctx);
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		BTSAY("no %s in the root filesystem\n", path);
++		return false;
++	}
++	if (vnode_size(vp, &fsize, ctx) != 0 || fsize <= 0 || fsize > (off_t)0x7fffffff) {
++		BTSAY("%s: no usable size\n", path);
++		goto out;
++	}
++	if (VNOP_OPEN(vp, FREAD, ctx) != 0) {
++		BTSAY("%s: cannot open\n", path);
++		goto out;
++	}
++	opened = true;
++	data = kalloc_data((vm_size_t)fsize, Z_WAITOK);
++	if (data == NULL) {
++		BTSAY("%s: no memory for %lld bytes\n", path, (long long)fsize);
++		goto out;
++	}
++	error = vn_rdwr(UIO_READ, vp, (caddr_t)data, (int)fsize, 0, UIO_SYSSPACE, IO_NODELOCKED, kerncred, &resid, p);
++	if (error != 0 || resid != 0) {
++		BTSAY("%s: read failed (%d, %d left)\n", path, error, resid);
++		goto out;
++	}
++	*data_out = data;
++	*size_out = (uint32_t)fsize;
++	ok = true;
++	data = NULL;
++out:
++	if (data != NULL) {
++		kfree_data(data, (vm_size_t)fsize);
++	}
++	if (opened) {
++		(void)VNOP_CLOSE(vp, FREAD, ctx);
++	}
++	vnode_put(vp);
++	return ok;
++}
++
++/* one file sent in segments: true when all were taken. NAME in the firmware directory. */
++static bool
++download(const char *name)
++{
++	static uint8_t command[BT_QCA_COMMAND_MOST];
++	uint8_t *data = NULL;
++	uint32_t size = 0, count;
++	struct bt_qca_file f;
++
++	if (!fw_read(name, &data, &size)) {
++		return false;
++	}
++	f = bt_qca_identify(data, size);
++	if (f.kind == BT_QCA_NOT_ONE) {
++		BTSAY("%s (%u bytes) is neither a TLV file nor an ELF one\n", name, size);
++		kfree_data(data, size);
++		return false;
++	}
++	count = bt_qca_segments(size);
++	BTSAY("sending %s/%s: %s, %u bytes in %u segments (download mode %u, product %#x, ROM build %#x, patch %#x)\n",
++	    fw_dir(), name, f.kind == BT_QCA_PATCH ? "a TLV patch" : f.kind == BT_QCA_NVM ? "a TLV configuration" :
++	    "an ELF patch", size, count, f.mode, f.product, f.rom_build, f.patch_version);
++	for (uint32_t i = 0; i < count; i++) {
++		unsigned n = bt_qca_segment(command, sizeof(command), data, size, i);
++
++		if (n == 0 || !transmit(command, n)) {
++			BTSAY("segment %u of %s not sent\n", i, name);
++			kfree_data(data, size);
++			return false;
++		}
++		if (bt_qca_answered(f.mode, size, i) && !wait_segment(i)) {
++			kfree_data(data, size);
++			return false;
++		}
++	}
++	BTSAY("%s taken\n", name);
++	kfree_data(data, size);
++	return true;
++}
++
++/* the first of NAMES that is readable+taken; OVERRIDE (a boot-arg name) picks one file instead */
++static bool
++download_any(const char *const *names, unsigned count, const char *override_arg, const char *kind)
++{
++	char chosen[128] = "";
++
++	if (override_arg != NULL) {
++		if (PE_parse_boot_argn(override_arg, chosen, sizeof(chosen)) && chosen[0] != '\0') {
++			return download(chosen);
++		}
++	}
++	for (unsigned i = 0; i < count; i++) {
++		if (download(names[i])) {
++			return true;
++		}
++		BTSAY("no %s %s; trying the next\n", kind, names[i]);
++	}
++	BTSAY("no %s found in %s\n", kind, fw_dir());
++	return false;
++}
++
++/* The patch, then the configuration, then HCI_Reset, after which the controller runs what it was given */
++static bool
++firmware(void)
++{
++	static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
++	static const char *const patch_names[] = { "crbtfw21.tlv", "crbtfw20.tlv", "crbtfw11.tlv" };
++	static const char *const nvm_names[] = { "crnv21.bin", "crnv20.bin", "crnv11.bin" };
++
++	if (!download_any(patch_names, sizeof(patch_names) / sizeof(patch_names[0]), "sweetbt_rampatch", "patch")) {
++		return false;
++	}
++	if (!download_any(nvm_names, sizeof(nvm_names) / sizeof(nvm_names[0]), "sweetbt_nvm", "configuration")) {
++		return false;
++	}
++	BTSAY("sending HCI_Reset after the firmware\n");
++	return transmit(reset, sizeof(reset)) && wait_event(false);
++}
++
++/* ---- handed to Darwin (bsd/dev/sweet_bt_host.c carries the packets) ---------------------------------------- */
++
++static int
++controller_send(const uint8_t *h4, unsigned length)
++{
++	if (tx_lost) {
++		return EIO;
++	}
++	if (!transmit(h4, length)) {
++		tx_lost = true;
++		BTSAY("a packet of %u bytes went out in part, or not at all: the controller is out of step with "
++		    "what would follow, and is sent nothing more\n", length);
++		return EIO;
++	}
++	return 0;
++}
++
++/*
++ * Out of step with the controller: what is left of the FIFO's word and what comes until the line has been quiet for
++ * 5 ms is thrown away, so that the next byte read is, as like as not, the start of a packet -- for 50 ms at most. -1.
++ */
++static int
++out_of_step(void)
++{
++	unsigned dropped = rx_left;
++	uint64_t until = sweet_bt_now_us() + 50000;
++	uint8_t byte;
++
++	rx_left = 0;
++	while (dropped < 65536 && sweet_bt_now_us() < until &&
++	    receive_byte(&byte, sweet_bt_now_us() + 5000 < until ? sweet_bt_now_us() + 5000 : until)) {
++		dropped++;
++	}
++	BTSAY("%u more bytes thrown away to be in step again\n", dropped);
++	return -1;
++}
++
++/* A whole H4 packet from the controller: its type within WAIT_MS, the rest within 200 ms of it; -1: out of step */
++static int
++controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
++{
++	uint64_t deadline = sweet_bt_now_us() + (uint64_t)wait_ms * 1000ull;
++	unsigned have = 0, length = 0, header;
++
++	if (room < 5 || !receive_byte(&h4[0], deadline)) {
++		return 0;
++	}
++	have = 1;
++	/* (what a controller sends: ACL 2, SCO 3, an event 4, ISO 5; its header has the length) */
++	header = h4[0] == BT_H4_EVENT ? 3 : h4[0] == BT_H4_SCO ? 4 : h4[0] == BT_H4_ACL || h4[0] == BT_H4_ISO ? 5 : 0;
++	if (header == 0) {
++		BTSAY("a byte %#x from the controller where a packet was to begin: out of step\n", h4[0]);
++		return out_of_step();
++	}
++	deadline = sweet_bt_now_us() + 200000;
++	while (have < header || have < (length = bt_h4_length(h4, have))) {
++		if (length > room) {
++			BTSAY("a packet of %u bytes from the controller, room for %u: out of step\n", length, room);
++			return out_of_step();
++		}
++		if (!receive_byte(&h4[have], deadline)) {
++			BTSAY("a packet from the controller cut short after %u bytes\n", have);
++			return out_of_step();
++		}
++		have++;
++	}
++	return (int)have;
++}
++
++static const struct sweet_bt_controller qualcomm_uart = {
++	.name = "the Qualcomm WCN3990 controller on the UART", .send = controller_send, .receive = controller_receive,
++};
++
++/* ---- inspection before powering ----------------------------------------------------------------------------- */
++
++static bool
++inspect(void)
++{
++	unsigned pins[4] = { BT_PIN_CTS, BT_PIN_RTS, BT_PIN_TX, BT_PIN_RX };
++
++	BTSAY("GCC votes %#x\n", rd(gcc + BT_GCC_VOTE));
++	for (unsigned i = 0; i < 4; i++) {
++		uint32_t off = BT_TLMM_PIN(pins[i]);
++		uint32_t cfg = rd(tlmm_south + off);
++
++		BTSAY("gpio%u cfg %#x level %u\n", pins[i], cfg, rd(tlmm_south + off + 4u) & 1u);
++	}
++	BTSAY("GCC halt %#x %#x %#x %#x %#x; RCG cmd %#x cfg %#x\n",
++	    rd(gcc + BT_HALT_M_AHB), rd(gcc + BT_HALT_S_AHB), rd(gcc + BT_HALT_CORE), rd(gcc + BT_HALT_CORE_2X),
++	    rd(gcc + BT_HALT_S3), rd(gcc + BT_RCG), rd(gcc + BT_RCG + 4u));
++	if (!((rd(gcc + BT_HALT_M_AHB) & (1u << 31)) || (rd(gcc + BT_HALT_S_AHB) & (1u << 31)))) {
++		(void)engine_ready();
++	} else {
++		BTSAY("the serial engine's clocks are off: its registers are read once they are on, not before\n");
++	}
++	return true;
++}
++
++/* ---- the thread ---------------------------------------------------------------------------------------------- */
++
++/* Wait for the root filesystem, which is mounted after this driver runs; false when it does not come. */
++static bool
++wait_root(unsigned seconds)
++{
++	vnode_t root;
++
++	for (unsigned i = 0; i < seconds * 10; i++) {
++		root = vfs_rootvnode();
++		if (root != NULL) {
++			vnode_put(root);
++			return true;
++		}
++		sleep_us(100000);
++	}
++	return false;
++}
++
++static void
++sweet_bt_thread(__unused void *arg, __unused wait_result_t result)
++{
++	int mode = 0, fw = 1;
++	static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
++	static const uint8_t getver[] = { 1, 0, 0xfc, 1, 0x19 };
++
++	(void)PE_parse_boot_argn("sweetbt", &mode, sizeof(mode));
++	/* sweetbt_fw=0: at sweetbt=2, the controller handed over as its ROM runs, without the firmware in
++	 * /private/var/local/fw/bt/ */
++	(void)PE_parse_boot_argn("sweetbt_fw", &fw, sizeof(fw));
++
++	se = ml_io_map(BT_SE_PA, BT_SE_SIZE);
++	wrapper = ml_io_map(BT_WRAPPER_PA, BT_WRAPPER_SIZE);
++	gcc = ml_io_map(BT_GCC_PA, BT_GCC_SIZE);
++	tlmm_south = ml_io_map(BT_TLMM_SOUTH_PA, BT_TLMM_SOUTH_SIZE);
++	tlmm_north = ml_io_map(BT_TLMM_NORTH_PA, BT_TLMM_NORTH_SIZE);
++	if (!se || !wrapper || !gcc || !tlmm_south || !tlmm_north) {
++		BTSAY("mapping failed\n");
++		goto done;
++	}
++	if (!inspect() || mode == -1) {
++		goto done;
++	}
++	if (!power_on() || !clocks_on() || !engine_ready()) {
++		goto failed;
++	}
++	BTSAY("QUP HW version %#x\n", rd(wrapper + 4));
++	/* The engine's oversampling (16 from QUP 2.5, 32 before) and the controller's CTS are what the first
++	 * answer depends on; each way is tried in turn, the engine's own loopback first. */
++	{
++		static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
++		bool answered = false;
++
++		/* WCN3990 power-on pulse at 115200 (one byte, no flow control), after the rails are up */
++		if (!uart_init(16, false)) {
++			goto failed;
++		}
++		{
++			static const uint8_t pulse[1] = { 0xfc };
++
++			if (transmit(pulse, sizeof(pulse))) {
++				sleep_ms(100);
++			}
++		}
++		uart_stop_rx();
++		for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]) && !answered; w++) {
++			if (w > 0) {
++				uart_stop_rx();
++			}
++			if (!uart_init(ways[w].sampling, ways[w].flow)) {
++				goto failed;
++			}
++			uart_state("after setup");
++			uart_loopback();
++			BTSAY("sending HCI_Reset\n");
++			answered = transmit(reset, sizeof(reset)) && wait_event(false);
++			uart_state(answered ? "answered" : "no answer");
++		}
++		if (!answered) {
++			goto failed;
++		}
++	}
++	BTSAY("sending Qualcomm EDL_PATCH_GETVER\n");
++	if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
++		goto failed;
++	}
++	if (mode == 2 && fw) {
++		if (!wait_root(60)) {
++			BTSAY("no root filesystem; no firmware\n");
++			goto failed;
++		}
++		if (!firmware()) {
++			BTSAY("the firmware was not taken\n");
++			goto failed;
++		}
++		BTSAY("identification complete; the firmware taken\n");
++	} else {
++		BTSAY("identification complete; no firmware downloaded%s\n", mode != 2 ? "" : " (sweetbt_fw=0)");
++	}
++	if (mode == 2) {
++		int error = sweet_bt_host_start(&qualcomm_uart);
++
++		if (error != 0) {
++			BTSAY("not handed to Darwin (%d)\n", error);
++			goto failed;
++		}
++		BTSAY("the controller is Darwin's from here on\n");
++	}
++	goto done;
++failed:
++	BTSAY("bring-up stopped; not handed to Darwin\n");
++done:
++	BTSAY("done\n");
++	thread_terminate(current_thread());
++}
++
++void
++sweet_bt_init(void)
++{
++	int mode = 0;
++	thread_t thread;
++
++	/* sweetbt=-1 read and log only; sweetbt=1 power, UART, HCI identification; sweetbt=2 then firmware + Darwin;
++	 * sweetbt=0/absent off. */
++	if (!PE_parse_boot_argn("sweetbt", &mode, sizeof(mode)) || (mode != -1 && mode != 1 && mode != 2)) {
++		return;
++	}
++	if (kernel_thread_start(sweet_bt_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_bt.h b/bsd/dev/sweet_bt.h
+new file mode 100644
+index 0000000..9f7f0d3
+--- /dev/null
++++ b/bsd/dev/sweet_bt.h
+@@ -0,0 +1,23 @@
++/*
++ * SWEET Bluetooth: the controller interface between bsd/dev/sweet_bt.c (a Qualcomm WCN3990 on the QUP GENI UART)
++ * and bsd/dev/sweet_bt_host.c (Darwin's bluetoothd), plus iokit's BoardBluetooth.
++ */
++#ifndef _SWEET_BT_H
++#define _SWEET_BT_H
++
++#include <stdint.h>
++
++/* A controller, once it has answered: whole H4 packets in both directions */
++struct sweet_bt_controller {
++	const char *name;
++	int (*send)(const uint8_t *h4, unsigned length);    /* 0 when all of it went out; EIO otherwise */
++	int (*receive)(uint8_t *h4, unsigned room, unsigned wait_ms);  /* its length; 0 when none; -1 out of step */
++};
++
++/* Made in the order bluetoothd comes to it backwards; see sweet_bt_host.c. 0 when bluetoothd can find it. */
++int sweet_bt_host_start(const struct sweet_bt_controller *controller);
++
++/* Boot-arg `sweetbt=-1|1|2`; called at sweet_ufs_init(). */
++void sweet_bt_init(void);
++
++#endif /* _SWEET_BT_H */
+diff --git a/bsd/dev/sweet_bt_hci.h b/bsd/dev/sweet_bt_hci.h
+new file mode 100644
+index 0000000..30bcf4c
+--- /dev/null
++++ b/bsd/dev/sweet_bt_hci.h
+@@ -0,0 +1,177 @@
++/*
++ * Bluetooth between Darwin's bluetoothd and a controller that is not Apple's: H4 packets, and what has to be
++ * answered or changed on the way so that bluetoothd, which was written for Broadcom's and Apple's own
++ * controllers, takes the controller it finds. Pure: no hardware, no locks; bsd/dev/sweet_bt_host.c does the moving.
++ *
++ * Ported from HakiOS (hakios-xnu-kernel 62e09f850f1f, drivers/board/bt_hci.h, APSL-2.0), itself from HakiOS's
++ * MediaTek port (hakios-mt6768, redwood_btsk.c / redwood_mtkbt_skel.c) and the OnePlus Nord 2 port of iOS built on
++ * it (frxncyyy/ios-denniz, piece 0721), both under the Apple Public Source License 2.0. Darwin 27's bluetoothd (as
++ * 16.7's) opens com.apple.uart.sk.bluetooth, "marconi-bt" or "bluetooth", transport-encoding, local-mac-address.
++ */
++#ifndef _SWEET_BT_HCI_H
++#define _SWEET_BT_HCI_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++/* H4: a packet's type, then its header; 1 command, 2 ACL data, 3 SCO data, 4 event, 5 ISO data */
++#define BT_H4_COMMAND           1
++#define BT_H4_ACL               2
++#define BT_H4_SCO               3
++#define BT_H4_EVENT             4
++#define BT_H4_ISO               5
++#define BT_H4_MOST              (5 + 0x3fff)    /* the longest packet there is (ISO) */
++
++/* What is answered or changed, a bit each (sweetbt_quirks=, default BT_Q_DEFAULT) */
++#define BT_Q_VENDOR             0x01u   /* Broadcom's and Apple's vendor commands (OGF 0x3f) answered done, with the data
++                                         * bluetoothd's parsers read after the status; never sent to the controller */
++#define BT_Q_ERRDATA            0x02u   /* Read/Write Default Erroneous Data Reporting answered (the controller may not have it:
++                                         * bluetoothd's HCI initialisation ends with it, and fails without it) */
++#define BT_Q_LE_COMMANDS        0x04u   /* Read Local Supported Commands: the LE commands bluetoothd counts on, and the two above, said */
++#define BT_Q_VENDOR_EVENTS      0x08u   /* the controller's own vendor events (0xff) not handed on: bluetoothd takes them for Broadcom's */
++#define BT_Q_LEGACY_LE          0x10u   /* LE Read Periodic Advertiser List Size answered: the one extended-advertising command of the
++                                         * initialisation, after which a controller may refuse legacy LE scanning (Core 5.x, Vol 4 E 3.1.1) */
++#define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE)
++
++/* A whole packet's length from its first bytes: 0 while there are too few of them to say, or for a type there is not */
++static inline unsigned
++bt_h4_length(const uint8_t *b, unsigned have)
++{
++	if (have < 1) {
++		return 0;
++	}
++	switch (b[0]) {
++	case BT_H4_COMMAND:
++	case BT_H4_SCO:
++		return have >= 4 ? 4u + b[3] : 0;
++	case BT_H4_ACL:
++		return have >= 5 ? 5u + (b[3] | ((unsigned)b[4] << 8)) : 0;
++	case BT_H4_EVENT:
++		return have >= 3 ? 3u + b[2] : 0;
++	case BT_H4_ISO:
++		return have >= 5 ? 5u + ((b[3] | ((unsigned)b[4] << 8)) & 0x3fff) : 0;
++	default:
++		return 0;
++	}
++}
++
++/*
++ * What a host wrote, a run of bytes in a queue of ROOM: the length of the whole packet at its head; 0 while it is not
++ * all there yet; -1 when the run cannot be a host's packets (an event, which only a controller sends; a type there is
++ * not; a packet longer than the queue, which would never be whole there) and is to be thrown away.
++ */
++static inline int
++bt_h4_from_host(const uint8_t *q, unsigned have, unsigned room)
++{
++	unsigned n = bt_h4_length(q, have);
++
++	if (have == 0) {
++		return 0;
++	}
++	if (q[0] == BT_H4_EVENT || (have >= 5 && n == 0) || n > room) {
++		return -1;
++	}
++	return n <= have ? (int)n : 0;           /* (n is 0 while its header is not all there) */
++}
++
++/* a command's opcode (H4 type 1), 0 for anything else */
++static inline uint16_t
++bt_opcode(const uint8_t *c, unsigned n)
++{
++	return n >= 4 && c[0] == BT_H4_COMMAND ? (uint16_t)(c[1] | (c[2] << 8)) : 0;
++}
++
++/* Command Complete for OPCODE with status 0 and DATA zero bytes after it, the first FIRST: into EVENT, its length */
++static inline unsigned
++bt_command_complete(uint8_t *event, unsigned room, uint16_t opcode, unsigned data, int first)
++{
++	if (room < 7 + data || data > 255 - 4) {
++		return 0;
++	}
++	event[0] = BT_H4_EVENT;
++	event[1] = 0x0e;
++	event[2] = (uint8_t)(4 + data);
++	event[3] = 1;                           /* (the controller may take one more command) */
++	event[4] = (uint8_t)opcode;
++	event[5] = (uint8_t)(opcode >> 8);
++	event[6] = 0;
++	memset(event + 7, 0, data);
++	if (data != 0 && first >= 0) {
++		event[7] = (uint8_t)first;
++	}
++	return 7 + data;
++}
++
++/*
++ * A command bluetoothd wrote: the answer it gets from the kernel instead of the controller, into EVENT, its length;
++ * 0: the command goes to the controller.
++ */
++static inline unsigned
++bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, unsigned room)
++{
++	uint16_t op = bt_opcode(c, n);
++
++	if (op == 0) {
++		return 0;
++	}
++	if ((op == 0x0c5a || op == 0x0c5b) && (quirks & BT_Q_ERRDATA)) {
++		/* Read (0x0c5a): status, then the mode, 0, reporting off -- which is what a controller without it does */
++		return bt_command_complete(event, room, op, op == 0x0c5a ? 1 : 0, 0);
++	}
++	if (op == 0x204a && (quirks & BT_Q_LEGACY_LE)) {
++		return bt_command_complete(event, room, op, 1, 0x10);   /* (sixteen, what one such controller said itself) */
++	}
++	if ((op >> 10) != 0x3f || !(quirks & BT_Q_VENDOR)) {
++		return 0;
++	}
++	/*
++	 * A vendor command: done. Its answer has what the command's parser in bluetoothd reads after the status, zeros:
++	 * 0xfd1b (calibration) 64 bytes, the first 0x51; 0xfce2 (a family) by its sub-command -- 0x15 and 0x36 (antennas) 16,
++	 * 0x0d (profiling statistics, parsed as four 16-bit numbers: bluetoothd aborts with fewer) 8, 0x2d 4, 0x05 and 0x0a 1;
++	 * 0xfd48 1; every other none. More than a parser reads is not harmless: 0xfce9's stalled the initialisation.
++	 * (Write_BD_ADDR, 0xfc01, is among them: the controller keeps the address it has.)
++	 */
++	{
++		uint8_t sub = n >= 5 ? c[4] : 0;
++		unsigned data = 0;
++		int first = -1;
++
++		if (op == 0xfd1b) {
++			data = 64;
++			first = 0x51;
++		} else if (op == 0xfce2) {
++			data = sub == 0x15 || sub == 0x36 ? 16 : sub == 0x0d ? 8 : sub == 0x2d ? 4 : sub == 0x05 || sub == 0x0a ? 1 : 0;
++		} else if (op == 0xfd48) {
++			data = 1;
++		}
++		return bt_command_complete(event, room, op, data, first);
++	}
++}
++
++/*
++ * A packet from the controller, changed in place for bluetoothd: its length after, 0 when it is not to be handed on.
++ */
++static inline unsigned
++bt_rewrite(uint8_t *p, unsigned n, uint32_t quirks)
++{
++	if (n >= 3 && p[0] == BT_H4_EVENT && p[1] == 0xff && (quirks & BT_Q_VENDOR_EVENTS)) {
++		return 0;
++	}
++	/* Read Local Supported Commands (0x1002): 64 bytes of bits after the status */
++	if ((quirks & BT_Q_LE_COMMANDS) && n >= 7 + 64 && p[0] == BT_H4_EVENT && p[1] == 0x0e && p[2] >= 4 + 64 && p[4] == 0x02 &&
++	    p[5] == 0x10 && p[6] == 0) {
++		static const uint8_t le[4] = { 0xf7, 0xff, 0xff, 0x7f };        /* octets 25 to 28: the LE commands of 4.0 to 4.2 */
++
++		for (unsigned i = 0; i < 4; i++) {
++			p[7 + 25 + i] |= le[i];
++		}
++		p[7 + 24] |= 0x60;                      /* LE Read Buffer Size, LE Read Local Supported Features */
++		if (quirks & BT_Q_ERRDATA) {
++			p[7 + 18] |= 0x0c;              /* Read/Write Default Erroneous Data Reporting: answered by bt_answer_here() */
++		}
++	}
++	return n;
++}
++
++#endif /* _SWEET_BT_HCI_H */
+diff --git a/bsd/dev/sweet_bt_host.c b/bsd/dev/sweet_bt_host.c
+new file mode 100644
+index 0000000..5c939b6
+--- /dev/null
++++ b/bsd/dev/sweet_bt_host.c
+@@ -0,0 +1,722 @@
++/*
++ * Bluetooth: the side bluetoothd talks to, for a controller a driver of ours has brought up (bsd/dev/sweet_bt.h).
++ *
++ * What bluetoothd opens, without BT_HCI_TRANSPORT in its environment (Darwin 27's as 16.7's):
++ *   - the IORegistry service "bluetooth" (iokit/Kernel/arm/BoardBluetooth.cpp): the address, and transport-encoding 3,
++ *     "H4BC";
++ *   - for H4BC, the kernel control com.apple.uart.sk.bluetooth (PF_SYSTEM, SOCK_STREAM). On it: getsockopt
++ *     0x40105412 gives the UUID of a Skywalk channel, which it opens (os_channel_create) and through which the
++ *     packets go, whole H4 packets a slot each; then the UART's settings on the same socket, as if it were one
++ *     (TIOCGETA, cfmakeraw, a speed, TIOCSETA: kept and given back);
++ *   - /dev/btwake, /dev/btreset and /dev/btpoweroff, which it opens and writes to (nothing is behind them here).
++ * A thread of ours carries the packets: what bluetoothd writes, a whole H4 packet at a time, to the controller --
++ * or answered here instead (sweet_bt_hci.h: what a controller that is not Broadcom's or Apple's does not answer as
++ * bluetoothd wants) -- and what the controller says, as bluetoothd is to see it, into the channel.
++ *
++ * Ported from HakiOS (hakios-xnu-kernel 62e09f850f1f, drivers/board/bt_host.c, APSL-2.0); see sweet_bt_hci.h
++ * for the upstreams named there.
++ *
++ * sweetbt_quirks=BITS: what is answered or changed (sweet_bt_hci.h, default BT_Q_DEFAULT).
++ */
++#define BTSAY(...) printf("SWEET BT: " __VA_ARGS__)
++
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <miscfs/devfs/devfs.h>
++#include <pexpert/pexpert.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/ioctl.h>
++#include <sys/kern_control.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/proc.h>
++#include <sys/random.h>
++#include <sys/systm.h>
++#include <sys/ttycom.h>
++#include <sys/uio.h>
++#include <skywalk/os_skywalk_private.h>
++
++#include "sweet_bt.h"
++#include "sweet_bt_hci.h"
++#include "sweet_bt_queue.h"
++
++static const struct sweet_bt_controller *controller;
++static uint32_t quirks = BT_Q_DEFAULT;
++
++static LCK_GRP_DECLARE(sweet_bt_lck_grp, "sweet-bt");
++static LCK_MTX_DECLARE(sweet_bt_lock, &sweet_bt_lck_grp);
++
++/* what bluetoothd wrote, not sent yet (a line: whole packets, perhaps the start of one more), and the whole packets for
++ * bluetoothd not in the channel yet (a ring): board/bt_queue.h, under sweet_bt_lock */
++static uint8_t tx_bytes[16384], rx_bytes[32768];
++static struct bt_line tx_line = { tx_bytes, sizeof(tx_bytes), 0 };
++static struct bt_ring rx_ring_queue = { rx_bytes, sizeof(rx_bytes), 0, 0 };
++static uint32_t tx_dropped, rx_dropped, answered_here, sent, received;
++
++/* ---- the Skywalk pipe -------------------------------------------------------------------------------------- */
++
++static nexus_controller_t pipe_controller;
++static uuid_t pipe_domain, pipe_provider, pipe_instance;
++static bool pipe_ready;
++static uintptr_t pipe_context;
++static kern_channel_ring_t tx_ring, rx_ring;
++static kern_pbufpool_t tx_pool, rx_pool;
++static bool channel_open;                       /* bluetoothd has the channel: what the controller says is queued for it */
++static bool tx_waiting;                         /* a packet of bluetoothd's is left in the TX ring for want of room */
++
++static errno_t pipe_domain_init(__unused kern_nexus_domain_provider_t d) { return 0; }
++static void pipe_domain_fini(__unused kern_nexus_domain_provider_t d) { }
++
++static errno_t
++pipe_pre_connect(__unused kern_nexus_provider_t p, proc_t who, kern_nexus_t nexus, __unused nexus_port_t port, kern_channel_t channel,
++    void **context)
++{
++	errno_t error = kern_nexus_get_pbufpool(nexus, &tx_pool, &rx_pool);
++
++	*context = channel;
++	BTSAY("the channel opened by pid %d (%d)\n", proc_pid(who), error);
++	/* (without its pools a TX packet could not be given back, nor an RX one made: the channel is refused) */
++	return error != 0 ? error : (tx_pool == NULL || rx_pool == NULL) ? ENOMEM : 0;
++}
++
++/* a channel opened: a session of bluetoothd's begins, with nothing of the last one's (what the controller said for it, the
++ * start of a packet it did not finish) */
++static errno_t
++pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c)
++{
++	lck_mtx_lock(&sweet_bt_lock);
++	rx_ring_queue.head = rx_ring_queue.count = 0;
++	tx_line.count = 0;
++	channel_open = true;
++	lck_mtx_unlock(&sweet_bt_lock);
++	return 0;
++}
++static void pipe_pre_disconnect(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c) { }
++
++static void
++pipe_disconnected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c)
++{
++	lck_mtx_lock(&sweet_bt_lock);
++	channel_open = false;
++	lck_mtx_unlock(&sweet_bt_lock);
++	BTSAY("the channel closed\n");
++}
++
++static errno_t
++pipe_ring_init(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c, kern_channel_ring_t ring,
++    boolean_t is_tx, void **context)
++{
++	lck_mtx_lock(&sweet_bt_lock);
++	if (is_tx) {
++		tx_ring = ring;
++	} else {
++		rx_ring = ring;
++	}
++	lck_mtx_unlock(&sweet_bt_lock);
++	*context = ring;
++	return 0;
++}
++
++static void
++pipe_ring_fini(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_channel_ring_t ring)
++{
++	lck_mtx_lock(&sweet_bt_lock);
++	if (ring == tx_ring) {
++		tx_ring = NULL;
++	} else if (ring == rx_ring) {
++		rx_ring = NULL;
++	}
++	lck_mtx_unlock(&sweet_bt_lock);
++}
++
++static errno_t
++pipe_slot_init(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_ring_t r, kern_channel_slot_t slot,
++    __unused uint32_t index, struct kern_slot_prop **properties, void **context)
++{
++	*properties = NULL;
++	*context = slot;
++	return 0;
++}
++
++static void pipe_slot_fini(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_ring_t r,
++    __unused kern_channel_slot_t s, __unused uint32_t index) { }
++
++/* bytes bluetoothd wrote into the line for the controller; false when there is no room for them (they are dropped) */
++static bool
++tx_put_locked(const uint8_t *bytes, size_t length)
++{
++	if (length > tx_line.size || !bt_line_put(&tx_line, bytes, (unsigned)length)) {
++		tx_dropped += (uint32_t)length;
++		return false;
++	}
++	return true;
++}
++
++/*
++ * What bluetoothd put into the channel's TX ring: into the line, its slots given back -- as far as the line has room. A
++ * packet it has no room for yet is left in its slot, and those after it, in their order: the channel is told once the
++ * line has drained (carry), and bluetoothd's next sync takes them. (One longer than the whole line could never go: it is
++ * dropped.) A command or an ACL packet thrown away instead would leave bluetoothd waiting for an answer, or for the
++ * credit of a packet, that never comes.
++ */
++static errno_t
++pipe_sync_tx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_channel_ring_t ring, __unused uint32_t flags)
++{
++	kern_channel_slot_t slot = kern_channel_get_next_slot(ring, NULL, NULL), last = NULL;
++
++	while (slot != NULL) {
++		kern_packet_t packet = kern_channel_slot_get_packet(ring, slot);
++
++		if (packet != 0) {
++			kern_buflet_t buflet = kern_packet_get_next_buflet(packet, NULL);
++			uint8_t *base = buflet != NULL ? kern_buflet_get_data_address(buflet) : NULL;
++			uint32_t length = base != NULL ? kern_buflet_get_data_length(buflet) : 0;
++			bool room = true;
++
++			if (length > 0) {
++				lck_mtx_lock(&sweet_bt_lock);
++				if (length <= tx_line.size && length > tx_line.size - tx_line.count) {
++					room = false;
++					tx_waiting = true;
++				} else {
++					(void)tx_put_locked(base + kern_buflet_get_data_offset(buflet), length);
++				}
++				lck_mtx_unlock(&sweet_bt_lock);
++			}
++			if (!room) {
++				break;
++			}
++			(void)kern_channel_slot_detach_packet(ring, slot, packet);
++			if (tx_pool != NULL) {
++				kern_pbufpool_free(tx_pool, packet);
++			}
++		}
++		last = slot;
++		slot = kern_channel_get_next_slot(ring, slot, NULL);
++	}
++	if (last != NULL) {
++		kern_channel_advance_slot(ring, last);
++	}
++	(void)kern_channel_reclaim(ring);
++	return 0;
++}
++
++/* the packets for bluetoothd into the RX ring's free slots, a packet a slot */
++static errno_t
++pipe_sync_rx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_channel_ring_t ring, __unused uint32_t flags)
++{
++	kern_channel_slot_t slot, last = NULL;
++
++	(void)kern_channel_reclaim(ring);
++	slot = kern_channel_get_next_slot(ring, NULL, NULL);
++	lck_mtx_lock(&sweet_bt_lock);
++	while (slot != NULL && rx_ring_queue.count > 0 && rx_pool != NULL) {
++		kern_packet_t packet = 0;
++		kern_buflet_t buflet;
++		uint8_t *base;
++		unsigned length = bt_ring_next(&rx_ring_queue);
++
++		if (length == 0) {
++			(void)bt_ring_take(&rx_ring_queue, NULL);      /* (cannot be: only whole packets are queued) */
++			break;
++		}
++		if (kern_pbufpool_alloc_nosleep(rx_pool, 1, &packet) != 0 || packet == 0) {
++			break;
++		}
++		buflet = kern_packet_get_next_buflet(packet, NULL);
++		base = buflet != NULL ? kern_buflet_get_data_address(buflet) : NULL;
++		if (base == NULL || kern_buflet_get_data_limit(buflet) < length) {
++			kern_pbufpool_free(rx_pool, packet);
++			(void)bt_ring_take(&rx_ring_queue, NULL);      /* (one that does not fit a slot: dropped) */
++			rx_dropped++;
++			continue;
++		}
++		(void)bt_ring_take(&rx_ring_queue, base);
++		(void)kern_buflet_set_data_offset(buflet, 0);
++		(void)kern_buflet_set_data_length(buflet, (uint16_t)length);
++		(void)kern_packet_finalize(packet);
++		if (kern_channel_slot_attach_packet(ring, slot, packet) != 0) {
++			kern_pbufpool_free(rx_pool, packet);
++			break;
++		}
++		last = slot;
++		slot = kern_channel_get_next_slot(ring, slot, NULL);
++	}
++	lck_mtx_unlock(&sweet_bt_lock);
++	if (last != NULL) {
++		kern_channel_advance_slot(ring, last);
++	}
++	return 0;
++}
++
++/*
++ * A whole packet for bluetoothd: queued while it has the channel (else dropped: a session that has not begun is not to
++ * get it), and the channel told. Told under the lock: pipe_ring_fini takes it before the ring goes away, so the ring is
++ * not one a closing channel has freed; and telling only wakes whoever waits on the channel (na_notify), never coming
++ * back into pipe_sync_rx.
++ */
++static void
++deliver(const uint8_t *packet, unsigned length)
++{
++	lck_mtx_lock(&sweet_bt_lock);
++	if (!channel_open || !bt_ring_put(&rx_ring_queue, packet, length)) {
++		rx_dropped++;
++	} else if (rx_ring != NULL) {
++		(void)kern_channel_notify(rx_ring, 0);
++	}
++	lck_mtx_unlock(&sweet_bt_lock);
++}
++
++/* what pipe_make made, taken away again, the last first (what it did not get to is null) */
++static void
++pipe_unmake(void)
++{
++	lck_mtx_lock(&sweet_bt_lock);
++	pipe_ready = false;
++	lck_mtx_unlock(&sweet_bt_lock);
++	if (pipe_controller != NULL) {
++		if (!uuid_is_null(pipe_instance)) {
++			(void)kern_nexus_controller_free_provider_instance(pipe_controller, pipe_instance);
++			uuid_clear(pipe_instance);
++		}
++		if (!uuid_is_null(pipe_provider)) {
++			(void)kern_nexus_controller_deregister_provider(pipe_controller, pipe_provider);
++			uuid_clear(pipe_provider);
++		}
++		kern_nexus_controller_destroy(pipe_controller);
++		pipe_controller = NULL;
++	}
++	if (!uuid_is_null(pipe_domain)) {
++		(void)kern_nexus_deregister_domain_provider(pipe_domain);
++		uuid_clear(pipe_domain);
++	}
++}
++
++static int
++pipe_make(void)
++{
++	nexus_attr_t attributes = NULL;
++	errno_t error;
++	struct kern_nexus_domain_provider_init domain = {
++		.nxdpi_version = KERN_NEXUS_DOMAIN_PROVIDER_CURRENT_VERSION, .nxdpi_flags = 0,
++		.nxdpi_init = pipe_domain_init, .nxdpi_fini = pipe_domain_fini,
++	};
++	struct kern_nexus_provider_init provider = {
++		.nxpi_version = KERN_NEXUS_DOMAIN_PROVIDER_CURRENT_VERSION, .nxpi_flags = NXPIF_VIRTUAL_DEVICE,
++		.nxpi_pre_connect = pipe_pre_connect, .nxpi_connected = pipe_connected, .nxpi_pre_disconnect = pipe_pre_disconnect,
++		.nxpi_disconnected = pipe_disconnected, .nxpi_ring_init = pipe_ring_init, .nxpi_ring_fini = pipe_ring_fini,
++		.nxpi_slot_init = pipe_slot_init, .nxpi_slot_fini = pipe_slot_fini, .nxpi_sync_tx = pipe_sync_tx,
++		.nxpi_sync_rx = pipe_sync_rx, .nxpi_tx_doorbell = NULL,
++	};
++	struct kern_nexus_init instance = { .nxi_version = KERN_NEXUS_CURRENT_VERSION, .nxi_flags = 0 };
++
++	read_random(&pipe_context, sizeof(pipe_context));
++	if ((error = kern_nexus_register_domain_provider(NEXUS_TYPE_KERNEL_PIPE, (const uint8_t *)"board_bt", &domain, sizeof(domain),
++	    &pipe_domain)) != 0 || (error = kern_nexus_controller_create(&pipe_controller)) != 0 ||
++	    (error = kern_nexus_attr_create(&attributes)) != 0) {
++		BTSAY("the Skywalk pipe cannot be made (%d)\n", error);
++		pipe_unmake();
++		return error;
++	}
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_ANONYMOUS, 1);
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_TX_RINGS, 1);
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_RX_RINGS, 1);
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_TX_SLOTS, 64);
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_RX_SLOTS, 128);
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_SLOT_BUF_SIZE, 2048);
++	error = kern_nexus_controller_register_provider(pipe_controller, pipe_domain, (const uint8_t *)"com.apple.nexus.board_bt",
++	    &provider, sizeof(provider), attributes, &pipe_provider);
++	kern_nexus_attr_destroy(attributes);
++	if (error == 0) {
++		error = kern_nexus_controller_alloc_provider_instance(pipe_controller, pipe_provider, (const void *)pipe_context, NULL,
++		    &pipe_instance, &instance);
++	}
++	if (error != 0) {
++		BTSAY("the Skywalk pipe cannot be made (%d)\n", error);
++		pipe_unmake();
++		return error;
++	}
++	lck_mtx_lock(&sweet_bt_lock);
++	pipe_ready = true;
++	lck_mtx_unlock(&sweet_bt_lock);
++	return 0;
++}
++
++/* ---- the kernel control ------------------------------------------------------------------------------------ */
++
++/* struct termios of an arm64 program: its flags and speeds 64 bits each, 20 control characters */
++struct program_termios {
++	uint64_t c_iflag, c_oflag, c_cflag, c_lflag;
++	uint8_t c_cc[20];
++	uint8_t padding[4];
++	uint64_t c_ispeed, c_ospeed;
++};
++_Static_assert(sizeof(struct program_termios) == 72, "an arm64 program's termios");
++
++#define OPTION_CHANNEL_UUID     0x40105412u     /* getsockopt: the Skywalk channel's UUID */
++#define OPTION_TIOCGETA         0x40487413u
++#define OPTION_TIOCSETA         0x80487414u
++#define OPTION_TIOCSETAW        0x80487415u
++#define OPTION_TIOCSETAF        0x80487416u
++
++static struct program_termios termios = { .c_cflag = CS8 | CREAD | CLOCAL, .c_ispeed = 115200, .c_ospeed = 115200 };
++static kern_ctl_ref control;
++
++/*
++ * One socket at a time, the unit of the one connected (under sweet_bt_lock): there is one line, one UART's settings, and a
++ * second socket's connect would have emptied the line under the first one's half-written packet, its writes run into
++ * the first one's, its settings taken for the UART's. Another is refused while one is connected (EBUSY), and what is
++ * not the connected one's is refused too.
++ */
++static bool client_connected;
++static u_int32_t client_unit;
++
++/* (under sweet_bt_lock) */
++static bool
++is_client_locked(u_int32_t unit)
++{
++	return client_connected && client_unit == unit;
++}
++
++static errno_t
++control_connect(__unused kern_ctl_ref r, struct sockaddr_ctl *address, __unused void **context)
++{
++	char name[32] = "";
++	u_int32_t had = 0;
++	bool busy;
++
++	lck_mtx_lock(&sweet_bt_lock);
++	if (!(busy = client_connected)) {
++		client_connected = true;
++		client_unit = address->sc_unit;
++		tx_line.count = 0;              /* (nothing of a socket before this one's) */
++	} else {
++		had = client_unit;
++	}
++	lck_mtx_unlock(&sweet_bt_lock);
++	proc_selfname(name, sizeof(name));
++	if (busy) {
++		BTSAY("com.apple.uart.sk.bluetooth: %s (pid %d, unit %u) refused: unit %u has it\n", name, proc_selfpid(),
++		    address->sc_unit, had);
++		return EBUSY;
++	}
++	BTSAY("com.apple.uart.sk.bluetooth connected by %s (pid %d, unit %u)\n", name, proc_selfpid(), address->sc_unit);
++	return 0;
++}
++
++/* (also called for a socket whose connect was refused, with its own unit: the connected one is let go only by its own) */
++static errno_t
++control_disconnect(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context)
++{
++	bool was;
++
++	lck_mtx_lock(&sweet_bt_lock);
++	if ((was = is_client_locked(unit))) {
++		client_connected = false;
++	}
++	lck_mtx_unlock(&sweet_bt_lock);
++	if (was) {
++		BTSAY("com.apple.uart.sk.bluetooth unit %u disconnected (%u sent, %u received, %u answered here)\n", unit, sent,
++		    received, answered_here);
++	}
++	return 0;
++}
++
++/* (written to the socket itself: the same as into the channel) -- all of a write or none of it: the start of a packet
++ * left in the line would have the next one's bytes taken for the rest of it */
++static errno_t
++control_send(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, mbuf_t m, __unused int flags)
++{
++	errno_t error = 0;
++	size_t total = 0;
++
++	for (mbuf_t part = m; part != NULL; part = mbuf_next(part)) {
++		total += mbuf_len(part);
++	}
++	lck_mtx_lock(&sweet_bt_lock);
++	if (!is_client_locked(unit)) {
++		error = ENOTCONN;
++	} else if (total > tx_line.size - tx_line.count) {
++		tx_dropped += (uint32_t)total;
++		error = ENOBUFS;
++	} else {
++		for (mbuf_t part = m; part != NULL; part = mbuf_next(part)) {
++			(void)bt_line_put(&tx_line, mbuf_data(part), (unsigned)mbuf_len(part));
++		}
++	}
++	lck_mtx_unlock(&sweet_bt_lock);
++	mbuf_freem(m);
++	return error;
++}
++
++static errno_t
++control_setopt(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, int option, void *data, size_t length)
++{
++	uint32_t o = (uint32_t)option;
++	errno_t error = 0;
++
++	lck_mtx_lock(&sweet_bt_lock);
++	if (!is_client_locked(unit)) {
++		error = ENOTCONN;
++	} else if ((o == OPTION_TIOCSETA || o == OPTION_TIOCSETAW || o == OPTION_TIOCSETAF) && data != NULL &&
++	    length == sizeof(termios)) {
++		memcpy(&termios, data, sizeof(termios));        /* (kept, and given back by TIOCGETA) */
++		/* no baud/QCA change yet: the UART stays 115200 8N1; say so */
++		termios.c_ispeed = termios.c_ospeed = 115200;
++		termios.c_cflag = CS8 | CREAD | CLOCAL;   /* no wrong claim of a speed */
++	}
++	lck_mtx_unlock(&sweet_bt_lock);
++	return error;
++}
++
++static errno_t
++control_getopt(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, int option, void *data, size_t *length)
++{
++	uint32_t o = (uint32_t)option;
++	errno_t error = 0;
++
++	lck_mtx_lock(&sweet_bt_lock);
++	if (!is_client_locked(unit)) {
++		error = ENOTCONN;
++		*length = 0;
++	} else if (o == OPTION_CHANNEL_UUID && data != NULL && *length >= sizeof(uuid_t) && pipe_ready) {
++		memcpy(data, pipe_instance, sizeof(uuid_t));
++		*length = sizeof(uuid_t);
++	} else if (o == OPTION_TIOCGETA && data != NULL && *length >= sizeof(termios)) {
++		memcpy(data, &termios, sizeof(termios));
++		*length = sizeof(termios);
++	} else {
++		*length = 0;
++	}
++	lck_mtx_unlock(&sweet_bt_lock);
++	return error;
++}
++
++static int
++control_register(void)
++{
++	struct kern_ctl_reg reg;
++	errno_t error;
++
++	bzero(&reg, sizeof(reg));
++	strlcpy(reg.ctl_name, "com.apple.uart.sk.bluetooth", sizeof(reg.ctl_name));
++	reg.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;
++	reg.ctl_sendsize = 65536;
++	reg.ctl_recvsize = 65536;
++	reg.ctl_connect = control_connect;
++	reg.ctl_disconnect = control_disconnect;
++	reg.ctl_send = control_send;
++	reg.ctl_setopt = control_setopt;
++	reg.ctl_getopt = control_getopt;
++	if ((error = ctl_register(&reg, &control)) != 0) {
++		BTSAY("the kernel control com.apple.uart.sk.bluetooth cannot be registered (%d)\n", error);
++		control = NULL;
++	}
++	return error;
++}
++
++/* ---- /dev/btwake, /dev/btreset, /dev/btpoweroff: opened and written to by bluetoothd; nothing behind them --------- */
++
++static int node_open(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p) { return 0; }
++static int node_close(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p) { return 0; }
++static int node_read(__unused dev_t d, __unused struct uio *u, __unused int f) { return 0; }
++static const char *const node_names[] = { "btwake", "btreset", "btpoweroff" };
++
++/* what bluetoothd writes is taken, and nothing done with it -- but said, the first times: what it asks of these nodes is
++ * for a phone's log to show (a reset, the power, the wake line), before anything is put behind them */
++static int
++node_write(dev_t dev, struct uio *uio, __unused int f)
++{
++	static unsigned said;
++	uint8_t bytes[8];
++	user_ssize_t length = uio_resid(uio);
++	int error = 0;
++
++	if (length > 0 && said < 40) {
++		size_t n = length < (user_ssize_t)sizeof(bytes) ? (size_t)length : sizeof(bytes);
++
++		if ((error = uiomove((caddr_t)bytes, (int)n, uio)) == 0) {
++			said++;
++			BTSAY("bluetoothd wrote %lld bytes to /dev/%s, the first %02x (nothing is behind it)\n", (long long)length,
++			    minor(dev) < 3 ? node_names[minor(dev)] : "?", bytes[0]);
++		}
++	}
++	uio_setresid(uio, 0);
++	return error;
++}
++static int node_select(__unused dev_t d, __unused int w, __unused void *wql, __unused struct proc *p) { return 1; }
++
++static int
++node_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	switch (command) {
++	case TIOCGETA: {
++		struct termios *t = (struct termios *)(void *)data;
++
++		bzero(t, sizeof(*t));
++		t->c_cflag = CS8 | CREAD | CLOCAL | HUPCL;
++		t->c_ispeed = t->c_ospeed = 115200;
++		return 0;
++	}
++	case TIOCSETA: case TIOCSETAW: case TIOCSETAF: case TIOCEXCL: case TIOCNXCL: case TIOCSDTR: case TIOCCDTR:
++	case TIOCMBIS: case TIOCMBIC: case TIOCMSET: case TIOCFLUSH: case TIOCSBRK: case TIOCCBRK: case TIOCDRAIN:
++	case FIONBIO: case FIOASYNC:
++		return 0;
++	case TIOCMGET:
++		*(int *)(void *)data = TIOCM_CTS | TIOCM_DSR | TIOCM_CAR | TIOCM_RTS | TIOCM_DTR;
++		return 0;
++	case FIONREAD:
++		*(int *)(void *)data = 0;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static const struct cdevsw node_cdevsw = {
++	.d_open = node_open, .d_close = node_close, .d_read = node_read, .d_write = node_write, .d_ioctl = node_ioctl,
++	.d_stop = eno_stop, .d_reset = eno_reset, .d_select = node_select, .d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static int node_major = -1;
++static void *node_handles[3];
++
++static void
++nodes_remove(void)
++{
++	for (unsigned i = 0; i < 3; i++) {
++		if (node_handles[i] != NULL) {
++			devfs_remove(node_handles[i]);
++			node_handles[i] = NULL;
++		}
++	}
++	if (node_major >= 0) {
++		(void)cdevsw_remove(node_major, &node_cdevsw);
++		node_major = -1;
++	}
++}
++
++static int
++nodes_make(void)
++{
++	if ((node_major = cdevsw_add(-1, &node_cdevsw)) < 0) {
++		BTSAY("/dev/btwake and its fellows cannot be made\n");
++		return ENXIO;
++	}
++	for (unsigned i = 0; i < 3; i++) {
++		node_handles[i] = devfs_make_node(makedev(node_major, i), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "%s", node_names[i]);
++		if (node_handles[i] == NULL) {
++			BTSAY("/dev/%s cannot be made\n", node_names[i]);
++			nodes_remove();
++			return ENXIO;
++		}
++	}
++	return 0;
++}
++
++/* ---- the thread that carries the packets --------------------------------------------------------------------- */
++
++static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[300];
++
++static void
++carry(__unused void *parameter, __unused wait_result_t result)
++{
++	for (;;) {
++		int length;
++
++		/* what bluetoothd wrote: whole packets, to the controller or answered here */
++		for (;;) {
++			unsigned have;
++			uint8_t first;
++			int n;
++
++			lck_mtx_lock(&sweet_bt_lock);
++			have = tx_line.count;
++			first = tx_bytes[0];
++			n = bt_line_take(&tx_line, to_controller, sizeof(to_controller), &tx_dropped);
++			if (n != 0 && tx_waiting && tx_ring != NULL) {
++				tx_waiting = false;             /* room again: bluetoothd is told, and its next sync takes what waits */
++				(void)kern_channel_notify(tx_ring, 0);
++			}
++			lck_mtx_unlock(&sweet_bt_lock);
++			if (n < 0) {
++				BTSAY("%u bytes from bluetoothd that begin with %#x, no H4 packet a host sends: dropped\n", have, first);
++			}
++			if (n <= 0) {
++				break;
++			}
++			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
++				answered_here++;
++				deliver(answer, (unsigned)length);
++			} else if (controller->send(to_controller, (unsigned)n) == 0) {
++				sent++;
++			} else {
++				lck_mtx_lock(&sweet_bt_lock);
++				tx_dropped += (unsigned)n;
++				lck_mtx_unlock(&sweet_bt_lock);
++			}
++		}
++		/* what the controller says, a few milliseconds' wait at most and a few packets at most, so that bluetoothd's
++		 * packets are not kept waiting: an LE scan in a busy place has the controller send reports back to back, and a
++		 * command to stop it would wait behind them */
++		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
++			received++;
++			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
++				deliver(from_controller, (unsigned)length);
++			}
++		}
++	}
++}
++
++/*
++ * The Darwin side, made in the order bluetoothd comes to it backwards -- the nodes, the pipe, the kernel control, and
++ * the service it looks for last -- and, should a step fail, what the steps before it made taken away again: the
++ * controller's driver powers the controller down then, and bluetoothd is not to find a service with nothing behind it.
++ * (A second start, or one after a failed start, is refused or tried afresh.)
++ */
++int
++sweet_bt_host_start(const struct sweet_bt_controller *given)
++{
++	thread_t thread;
++	int error;
++
++	if (controller != NULL) {
++		return EBUSY;
++	}
++	PE_parse_boot_argn("sweetbt_quirks", &quirks, sizeof(quirks));
++	if ((error = nodes_make()) != 0) {
++		return error;
++	}
++	if ((error = pipe_make()) != 0) {
++		nodes_remove();
++		return error;
++	}
++	if ((error = control_register()) != 0) {
++		pipe_unmake();
++		nodes_remove();
++		return error;
++	}
++	if ((error = sweet_bt_publish()) != 0) {
++		(void)ctl_deregister(control);
++		control = NULL;
++		pipe_unmake();
++		nodes_remove();
++		return error;
++	}
++	controller = given;
++	if (kernel_thread_start(carry, NULL, &thread) != KERN_SUCCESS) {
++		controller = NULL;
++		sweet_bt_unpublish();
++		(void)ctl_deregister(control);
++		control = NULL;
++		pipe_unmake();
++		nodes_remove();
++		return ENOMEM;
++	}
++	thread_deallocate(thread);
++	BTSAY("%s is Darwin's: service \"bluetooth\", /dev/btwake, the Skywalk pipe and com.apple.uart.sk.bluetooth made "
++	    "(sweetbt_quirks=%#x)\n", controller->name, quirks);
++	return 0;
++}
+diff --git a/bsd/dev/sweet_bt_qca.h b/bsd/dev/sweet_bt_qca.h
+new file mode 100644
+index 0000000..53385f8
+--- /dev/null
++++ b/bsd/dev/sweet_bt_qca.h
+@@ -0,0 +1,183 @@
++/*
++ * Bluetooth: the firmware a Qualcomm controller is given before it is used -- its patch to the ROM ("rampatch") and
++ * its configuration (NVM) -- as the files the phone's Android has (vendor/firmware: crbtfw21.tlv, crnv21.bin) and as
++ * the commands that carry them. Pure: no hardware, no locks; bsd/dev/sweet_bt.c sends what is made here and hands back
++ * what the controller answers.
++ *
++ * Ported from HakiOS (hakios-xnu-kernel 62e09f850f1f, drivers/board/bt_qca.h, APSL-2.0) and checked against Linux
++ * drivers/bluetooth/btqca.c for the WCN3990:
++ *   - a TLV patch: one header word, its type in the low byte (1 the patch) and the length of what follows in the three
++ *     above; the patch's own header then says, among the rest, its "download mode": which answers the controller
++ *     leaves out while the segments come;
++ *   - an ELF patch (.mbn): sent as it is, every segment answered;
++ *   - the NVM: either a TLV header of type 2, or -- as every crnv*.bin in this port's firmware -- one type-4 header
++ *     enclosing the type-2 set and other sets that Linux does not parse but sends all the same. The file is sent
++ *     whole, as Linux sends it;
++ *   - every file goes in segments of at most 243 bytes, each the vendor command 0xfc00 with the sub-command 0x1e (TLV
++ *     request), the segment's length, and the segment; the controller answers each with a vendor event (0xff) whose
++ *     response type is 0x04 (the TLV download result) and whose status is 0 -- or with a Command Complete of 0xfc00,
++ *     status 0 -- unless the download mode says it leaves that answer out; the last segment is answered whatever the
++ *     mode says.
++ *
++ * The NVM is sent as it is: Linux changes two of its tags to turn on the controller's in-band sleep and a faster UART,
++ * which bsd/dev/sweet_bt.c, at 115200 baud without that sleep protocol, does not want.
++ */
++#ifndef _SWEET_BT_QCA_H
++#define _SWEET_BT_QCA_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#define BT_QCA_SEGMENT          243u    /* the most a segment carries */
++#define BT_QCA_TLV_REQUEST      0x1e    /* the sub-command of 0xfc00 that carries a segment */
++#define BT_QCA_OPCODE           0xfc00u /* EDL: Qualcomm's vendor command */
++#define BT_QCA_TLV_RESULT       0x04    /* the response type of a TLV segment's vendor event */
++#define BT_QCA_COMMAND_MOST     (4 + 2 + BT_QCA_SEGMENT)        /* a segment's H4 command, whole */
++
++enum bt_qca_kind {
++	BT_QCA_NOT_ONE = 0,             /* a file that is none of these, or one that says it is longer than it is */
++	BT_QCA_PATCH,                   /* a TLV patch (type 1) */
++	BT_QCA_NVM,                     /* a TLV configuration (type 2, perhaps inside a type-4 envelope) */
++	BT_QCA_ELF,                     /* an ELF patch (.mbn) */
++};
++
++/* Which answers the controller leaves out while a patch's segments come (a TLV patch's download mode) */
++#define BT_QCA_ANSWERS_ALL      0       /* none: each segment is answered */
++#define BT_QCA_NO_VENDOR_EVENT  1       /* no vendor event */
++#define BT_QCA_NO_COMPLETE      2       /* no Command Complete */
++#define BT_QCA_NO_EITHER        3       /* neither */
++
++struct bt_qca_file {
++	enum bt_qca_kind kind;
++	uint8_t mode;                   /* BT_QCA_ANSWERS_ALL ... BT_QCA_NO_EITHER (a TLV patch's; ANSWERS_ALL otherwise) */
++	uint16_t product, rom_build, patch_version;     /* a TLV patch's header says them; 0 otherwise */
++};
++
++static inline uint32_t
++bt_qca_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++/*
++ * What DATA, SIZE bytes long, is: a TLV patch or configuration whose header's length is what follows it, or an ELF file
++ * of at least its identification. A TLV patch's header (after the word: total size, data length, format version,
++ * signature, download mode, reserved, product, ROM build, patch version) is read for the download mode and the
++ * versions, which are said in the log.
++ *
++ * An NVM whose first word is type 4 is the enclosing form Linux accepts: the word's length covers the rest of the file
++ * and the type-2 set starts after it. The whole file is still what goes to the controller.
++ */
++static inline struct bt_qca_file
++bt_qca_identify(const uint8_t *data, uint32_t size)
++{
++	struct bt_qca_file f = { BT_QCA_NOT_ONE, BT_QCA_ANSWERS_ALL, 0, 0, 0 };
++	uint32_t word, length;
++
++	if (data == NULL) {
++		return f;
++	}
++	if (size >= 16 && data[0] == 0x7f && data[1] == 'E' && data[2] == 'L' && data[3] == 'F') {
++		f.kind = BT_QCA_ELF;
++		return f;
++	}
++	if (size < 4) {
++		return f;
++	}
++	word = bt_qca_le32(data);
++	length = word >> 8;
++	if (length == 0 || length > size - 4) {
++		return f;
++	}
++	switch (word & 0xff) {
++	case 1:
++		if (length < 22) {
++			return f;       /* (no room for the patch's own header) */
++		}
++		f.kind = BT_QCA_PATCH;
++		f.mode = data[4 + 10] <= BT_QCA_NO_EITHER ? data[4 + 10] : BT_QCA_ANSWERS_ALL;
++		f.product = (uint16_t)(data[4 + 12] | data[4 + 13] << 8);
++		f.rom_build = (uint16_t)(data[4 + 14] | data[4 + 15] << 8);
++		f.patch_version = (uint16_t)(data[4 + 16] | data[4 + 17] << 8);
++		return f;
++	case 2:
++		f.kind = BT_QCA_NVM;
++		return f;
++	case 4:
++		/* The enclosing header of an NVM: the type-2 set follows it. */
++		if (size >= 8 && (bt_qca_le32(data + 4) & 0xff) == 2) {
++			f.kind = BT_QCA_NVM;
++		}
++		return f;
++	default:
++		return f;
++	}
++}
++
++/* How many segments a file of SIZE bytes goes in */
++static inline uint32_t
++bt_qca_segments(uint32_t size)
++{
++	return (size + BT_QCA_SEGMENT - 1) / BT_QCA_SEGMENT;
++}
++
++/*
++ * The H4 command that carries segment NUMBER of DATA (SIZE bytes), into COMMAND (ROOM bytes): its length, 0 when there
++ * is no such segment or no room for it.
++ */
++static inline unsigned
++bt_qca_segment(uint8_t *command, unsigned room, const uint8_t *data, uint32_t size, uint32_t number)
++{
++	uint32_t at = number * BT_QCA_SEGMENT, length;
++
++	if (number >= bt_qca_segments(size)) {
++		return 0;
++	}
++	length = size - at < BT_QCA_SEGMENT ? size - at : BT_QCA_SEGMENT;
++	if (room < 6 + length) {
++		return 0;
++	}
++	command[0] = 1;                                 /* H4: a command */
++	command[1] = (uint8_t)BT_QCA_OPCODE;
++	command[2] = (uint8_t)(BT_QCA_OPCODE >> 8);
++	command[3] = (uint8_t)(2 + length);
++	command[4] = BT_QCA_TLV_REQUEST;
++	command[5] = (uint8_t)length;
++	memcpy(command + 6, data + at, length);
++	return 6 + length;
++}
++
++/* Is segment NUMBER of a file of SIZE bytes answered, in MODE? (the last always is) */
++static inline bool
++bt_qca_answered(uint8_t mode, uint32_t size, uint32_t number)
++{
++	return mode == BT_QCA_ANSWERS_ALL || mode == BT_QCA_NO_COMPLETE || number + 1 >= bt_qca_segments(size);
++}
++
++/*
++ * What the controller's EVENT (an H4 packet of N bytes) says of a segment: 1 taken, -1 refused (its status), 0 not an
++ * answer to a segment at all (another event, which the caller passes over).
++ */
++static inline int
++bt_qca_segment_answer(const uint8_t *event, unsigned n)
++{
++	/* A vendor event: response 0, the TLV download result; Linux's btqca checks exactly this for WCN3990. The
++	 * reference driver also accepted 0x1e (the request sub-command) and some controllers answer so. */
++	if (n >= 6 && event[0] == 4 && event[1] == 0xff && event[2] >= 3 && event[3] == 0x00 &&
++	    (event[4] == BT_QCA_TLV_RESULT || event[4] == BT_QCA_TLV_REQUEST)) {
++		return event[5] == 0 ? 1 : -1;
++	}
++	if (n >= 7 && event[0] == 4 && event[1] == 0x0e && event[2] >= 4 && event[4] == (uint8_t)BT_QCA_OPCODE &&
++	    event[5] == (uint8_t)(BT_QCA_OPCODE >> 8)) {
++		/* a Command Complete of 0xfc00: its status, then (as Linux's btqca reads it) the request it answers -- one of
++		 * another request (the version's, 0x19) is not a segment's, nor taken for one */
++		if (event[2] >= 5 && n >= 8 && event[7] != BT_QCA_TLV_REQUEST) {
++			return 0;
++		}
++		return event[6] == 0 ? 1 : -1;
++	}
++	return 0;
++}
++
++#endif /* _SWEET_BT_QCA_H */
+diff --git a/bsd/dev/sweet_bt_queue.h b/bsd/dev/sweet_bt_queue.h
+new file mode 100644
+index 0000000..a3c965b
+--- /dev/null
++++ b/bsd/dev/sweet_bt_queue.h
+@@ -0,0 +1,111 @@
++/*
++ * Bluetooth: the two queues between bluetoothd and the controller (bsd/dev/sweet_bt_host.c), as data alone -- no locks,
++ * no hardware -- so that a test runs them on a host. The caller holds its lock around each.
++ *
++ *   a line   what bluetoothd wrote, bytes in the order they came, whole H4 packets taken from its front (and a
++ *            run that cannot be a host's thrown away, bsd/dev/sweet_bt_hci.h's bt_h4_from_host);
++ *   a ring   whole packets for bluetoothd, each put in whole or not at all, taken out whole in the order they came.
++ *
++ * Ported from HakiOS (hakios-xnu-kernel 62e09f850f1f, drivers/board/bt_queue.h, APSL-2.0); see sweet_bt_hci.h
++ * for the upstreams named there.
++ */
++#ifndef _SWEET_BT_QUEUE_H
++#define _SWEET_BT_QUEUE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "sweet_bt_hci.h"
++
++struct bt_line {
++	uint8_t *bytes;
++	unsigned size, count;
++};
++
++/* N bytes at the line's end: false, and nothing of them put, when there is no room for all of them */
++static inline bool
++bt_line_put(struct bt_line *l, const uint8_t *bytes, unsigned n)
++{
++	if (n > l->size - l->count) {
++		return false;
++	}
++	memcpy(l->bytes + l->count, bytes, n);
++	l->count += n;
++	return true;
++}
++
++/*
++ * The whole packet at the line's front, taken into OUT (ROOM bytes): its length; 0 while none is whole; -1 when what is
++ * there cannot be a host's packets, or is a packet longer than ROOM -- the line is emptied, *DROPPED counts its bytes.
++ */
++static inline int
++bt_line_take(struct bt_line *l, uint8_t *out, unsigned room, uint32_t *dropped)
++{
++	int n = bt_h4_from_host(l->bytes, l->count, l->size);
++
++	if (n < 0 || (unsigned)n > room) {
++		*dropped += l->count;
++		l->count = 0;
++		return -1;
++	}
++	if (n == 0) {
++		return 0;
++	}
++	memcpy(out, l->bytes, (unsigned)n);
++	memmove(l->bytes, l->bytes + n, l->count - (unsigned)n);
++	l->count -= (unsigned)n;
++	return n;
++}
++
++struct bt_ring {
++	uint8_t *bytes;
++	unsigned size, head, count;
++};
++
++/* A whole packet of LENGTH bytes at the ring's end: false, and nothing of it put, when there is no room for all of it */
++static inline bool
++bt_ring_put(struct bt_ring *r, const uint8_t *packet, unsigned length)
++{
++	if (length == 0 || length > r->size - r->count) {
++		return false;
++	}
++	for (unsigned i = 0; i < length; i++) {
++		r->bytes[(r->head + r->count + i) % r->size] = packet[i];
++	}
++	r->count += length;
++	return true;
++}
++
++/* The length of the packet at the ring's front, 0 when it is empty (its header read across the ring's end) */
++static inline unsigned
++bt_ring_next(const struct bt_ring *r)
++{
++	uint8_t header[5];
++	unsigned have = r->count < 5 ? r->count : 5;
++
++	for (unsigned i = 0; i < have; i++) {
++		header[i] = r->bytes[(r->head + i) % r->size];
++	}
++	return bt_h4_length(header, have);
++}
++
++/* The packet at the ring's front, gone (copied into OUT unless it is NULL): its length, 0 when there was none */
++static inline unsigned
++bt_ring_take(struct bt_ring *r, uint8_t *out)
++{
++	unsigned length = bt_ring_next(r);
++
++	if (length == 0 || length > r->count) {
++		r->head = r->count = 0;         /* (cannot be: only whole packets are put; nothing is made of what is there) */
++		return 0;
++	}
++	for (unsigned i = 0; out != NULL && i < length; i++) {
++		out[i] = r->bytes[(r->head + i) % r->size];
++	}
++	r->head = (r->head + length) % r->size;
++	r->count -= length;
++	return length;
++}
++
++#endif /* _SWEET_BT_QUEUE_H */
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index a948307..72783aa 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -13,6 +13,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++int sweet_rpmh_bt_rails_on(void);
+ 
+ /* Live downstream DT has two positional reg entries, no reg-names. */
+ #define RH_RSC_PA       0x18220000u
+@@ -479,6 +480,42 @@ out:
+ 	return error;
+ }
+ 
++/*
++ * Bluetooth (0180): the WCN3990's shared rails, always-on vote for the controller's power. PM6150/PM6150L:
++ *   ldoa10 1.8 V VDD_IO, ldoc1 1.8 V VDD_XO, ldoc2 1.3 V VDD_RF, ldoc10 3.3 V VDD_CH0
++ * (dtb/sweet_k6a.dts bt_wcn3990; mainline wcn3990-pmu; downstream qca,bt-vdd-*). No BT_EN GPIO on sweet.
++ * Additive vote; nothing is voted off (Wi-Fi shares these rails). Caller is gated on sweetbt=.
++ */
++int
++sweet_rpmh_bt_rails_on(void)
++{
++	static const struct { const char *name; unsigned mv; } rails[] = {
++		{ "ldoa10", 1800 }, { "ldoc1", 1800 }, { "ldoc2", 1300 }, { "ldoc10", 3300 },
++	};
++	int error = EIO;
++
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	if (rh_poisoned) {
++		printf("SWEET RPMH: previous uncertain transaction; refusing further access\n");
++	} else {
++		error = rh_map();
++		for (unsigned i = 0; !error && i < sizeof(rails) / sizeof(rails[0]); ++i) {
++			uint32_t address = 0;
++			if ((error = rh_lookup(rails[i].name, RH_VRM, &address)) == 0) {
++				error = rh_send(address, rails[i].mv);
++			}
++			if (error) {
++				printf("SWEET RPMH: BT rail %s failed errno=%d\n", rails[i].name, error);
++				break;
++			}
++		}
++	}
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
+ /*
+  * Wi-Fi/modem votes for wland (Wi-Fi port 0131, behaviour from DC28088
+  * 0141/0149 but written in this file's own rh_lookup/rh_send style; none of
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 95aa64f..90684bc 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -52,6 +52,7 @@ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
++extern void sweet_bt_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_gpu_init(void);
+ extern void sweet_pmem_init(void);
+@@ -669,6 +670,7 @@ sweet_ufs_init(void)
+ 	sweet_pmem_init();       /* /dev/pmem, only with sweetpmem=1: bsd/dev/sweet_pmem.c (Wi-Fi 0130) */
+ 	sweet_rpmh_ddr_raise();  /* sweetddr=1: MC0/SH0 at the most, ACV apps (0174, Dana 0169 / HackiOS) */
+ 	sweet_wlan_smmu_start(); /* sweetsmmuwlan=1|2: BCM votes + WLAN SMMU stream (Wi-Fi 0132) */
++	sweet_bt_init();         /* sweetbt=-1|1|2: WCN3990 Bluetooth over QUP GENI SE3 + H4BC/Skywalk (0180) */
+ 	flame_wlan_init();       /* /dev/wlan, en0 + Apple80211 for wifid, only with sweetwifid=1 (Wi-Fi 0135) */
+ 	return 0;
+ }
+diff --git a/iokit/Kernel/arm/BoardBluetooth.cpp b/iokit/Kernel/arm/BoardBluetooth.cpp
+new file mode 100644
+index 0000000..d979f38
+--- /dev/null
++++ b/iokit/Kernel/arm/BoardBluetooth.cpp
+@@ -0,0 +1,99 @@
++/*
++ * The IORegistry service bluetoothd finds a controller by. bluetoothd (Darwin 27 as 16.7) looks for a service named
++ * "marconi-bt", then "bluetooth" (IOServiceNameMatching), and leaves at once without one ("No bluetooth on this
++ * device."). From it it reads:
++ *   local-mac-address   the controller's address, 6 bytes, as written (FindLocalMacAddress)
++ *   transport-encoding  4 bytes: 3 is "H4BC", the kernel control com.apple.uart.sk.bluetooth and a Skywalk channel
++ *                       (bsd/dev/sweet_bt_host.c); without BT_HCI_TRANSPORT in its environment it goes by this
++ *   transport-speed     4 bytes: the UART's speed it then asks for
++ * and Settings' Bluetooth (BluetoothManager) attaches only once the service is there. The address is the one the
++ * loader put into the device tree for MobileGestalt (/chosen mac-address-bluetooth0): the same in both places.
++ *
++ * Ported from HakiOS (hakios-xnu-kernel 62e09f850f1f, drivers/iokit/BoardBluetooth.cpp, APSL-2.0); see
++ * bsd/dev/sweet_bt_hci.h for the upstreams named there. `say` replaced with IOLog("SWEET BT: ...").
++ */
++#include <IOKit/IOLib.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOService.h>
++#include <libkern/c++/OSData.h>
++#include <sys/errno.h>
++
++extern "C" int sweet_bt_publish(void);
++extern "C" void sweet_bt_unpublish(void);
++
++class SweetBluetooth : public IOService
++{
++	OSDeclareDefaultStructors(SweetBluetooth);
++};
++
++OSDefineMetaClassAndStructors(SweetBluetooth, IOService);
++
++static SweetBluetooth * published;
++
++/* the address the loader gave the phone's Bluetooth: true when it is there and not all zeros */
++static bool
++loader_address(uint8_t address[6])
++{
++	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	OSData * data = chosen != NULL ? OSDynamicCast(OSData, chosen->getProperty("mac-address-bluetooth0")) : NULL;
++	bool found = false;
++
++	if (data != NULL && data->getLength() >= 6) {
++		memcpy(address, data->getBytesNoCopy(), 6);
++		found = (address[0] | address[1] | address[2] | address[3] | address[4] | address[5]) != 0;
++	}
++	OSSafeReleaseNULL(chosen);
++	return found;
++}
++
++int
++sweet_bt_publish(void)
++{
++	SweetBluetooth * made;
++	IOService * platform;
++	uint8_t address[6];
++	uint32_t encoding = 3, speed = 115200;
++
++	if (published != NULL) {
++		return 0;
++	}
++	if (!loader_address(address)) {
++		IOLog("SWEET BT: no address in /chosen mac-address-bluetooth0: no service \"bluetooth\" (bluetoothd would leave)\n");
++		return ENXIO;
++	}
++	made = OSTypeAlloc(SweetBluetooth);
++	if ((platform = IOService::getPlatform()) == NULL || made == NULL || !made->init()) {
++		OSSafeReleaseNULL(made);
++		return ENOMEM;
++	}
++	made->setName("bluetooth");
++	made->setProperty("local-mac-address", address, sizeof(address));
++	made->setProperty("transport-encoding", &encoding, sizeof(encoding));
++	made->setProperty("transport-speed", &speed, sizeof(speed));
++	if (!made->attach(platform)) {
++		made->release();
++		return ENXIO;
++	}
++	if (!made->start(platform)) {
++		made->detach(platform);
++		made->release();
++		return ENXIO;
++	}
++	made->registerService();
++	published = made;
++	IOLog("SWEET BT: service \"bluetooth\" registered (address %02x:%02x:%02x:%02x:%02x:%02x, transport H4BC)\n", address[0],
++	    address[1], address[2], address[3], address[4], address[5]);
++	return 0;
++}
++
++/* the service taken away (sweet_bt_host_start could not finish): bluetoothd is not to find a controller with nothing
++ * behind it */
++void
++sweet_bt_unpublish(void)
++{
++	if (published != NULL) {
++		published->terminate(kIOServiceSynchronous);
++		OSSafeReleaseNULL(published);
++	}
++}
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index ef04571..8eab042 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -8,6 +8,7 @@ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ 
+ # SWEET device-tree platform (empty translation unit on other boards)
+ iokit/Kernel/arm/SweetPlatformExpert.cpp                         optional iokitcpp
++iokit/Kernel/arm/BoardBluetooth.cpp                            optional iokitcpp
+ 
+ iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp

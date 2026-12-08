@@ -4,6 +4,7 @@
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem]
 [--gpupool] [--scale2] [--xr|--xr-x-art] [--wlan] [--amp] [--gamut-srgb]
+[--bt-mac [AA:BB:CC:DD:EE:FF]]
 """
 import hashlib, os, struct, sys
 
@@ -42,6 +43,40 @@ QEMU_VTIMER_INTID = 27
 
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 
+# Bluetooth address for /chosen mac-address-bluetooth0 (BoardBluetooth.cpp in patch 0180; iOS
+# Bluetooth reads the same property). Only emitted when `--bt-mac` is given; `--bt-mac` with no
+# value uses this synthetic locally-administered (unicast, bit 1 of first octet; not any real
+# phone's) address. Default output is unchanged without `--bt-mac`.
+DEFAULT_BT_MAC = bytes.fromhex('02000011103E')
+
+
+def parse_mac(s):
+    """'AA:BB:CC:DD:EE:FF', 'AA-BB-...', or 12 hex digits -> six bytes; fails loudly."""
+    t = s.strip().replace(':', '').replace('-', '').replace('.', '')
+    if len(t) != 12:
+        raise SystemExit(f'error: --bt-mac {s!r}: need 6 bytes (AA:BB:CC:DD:EE:FF)')
+    try:
+        raw = bytes.fromhex(t)
+    except ValueError:
+        raise SystemExit(f'error: --bt-mac {s!r}: not hex')
+    if len(raw) != 6:
+        raise SystemExit(f'error: --bt-mac {s!r}: need 6 bytes (AA:BB:CC:DD:EE:FF)')
+    if raw[0] & 1:
+        raise SystemExit(f'error: --bt-mac {s!r}: first octet has the multicast bit set')
+    return raw
+
+
+def scan_bt_mac(argv):
+    """`--bt-mac`/`--bt-mac=X`/`--bt-mac X` -> six bytes, or None when not given."""
+    for i, a in enumerate(argv):
+        if a == '--bt-mac':
+            if i + 1 < len(argv) and not argv[i + 1].startswith('-'):
+                return parse_mac(argv[i + 1])
+            return DEFAULT_BT_MAC
+        if a.startswith('--bt-mac='):
+            return parse_mac(a.split('=', 1)[1])
+    return None
+
 # The iOS userland is the iPhone X (iPhone10,3 / D22AP) IPSW. MobileGestalt
 # derives product type, device class, home-button-less UI, artwork etc. from
 # the root identity and /product of the real D22AP device tree. That tree is
@@ -78,7 +113,7 @@ def node(name, props=(), children=()):
 GPU_POOL_SIZE = 0x10000000
 
 
-def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wlan=False, amp=False, xr=False, x_art=False, gamut_srgb=False):
+def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wlan=False, amp=False, xr=False, x_art=False, gamut_srgb=False, bt_mac=None):
     # --xr (batch 1, SPEC_BATCH1-2026-11-28.md): 828x1792 @2x, the iPhone XR / 11 class (414x896 pt);
     # kernel 0172 selects it from disp0's canvas. Identity and /product stay the iPhone X's.
     scale2 = scale2 or xr
@@ -237,6 +272,10 @@ def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wla
     # as a plain plist instead of decrypting it with the effaceable key.
     defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
 
+    if bt_mac:
+        # `mac-address-bluetooth0`, emitted only when `--bt-mac` was given.
+        chosen.props.append(('mac-address-bluetooth0', 0, bytes(bt_mac)))
+
     # MobileGestalt HomeButtonType = IODeviceTree:/buttons home-button-type
     # (D22AP: 2, no Home button; absent = 0 = Home-button device).
     buttons = node('buttons', [
@@ -290,7 +329,7 @@ def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wla
 if __name__ == '__main__':
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
                  gpupool='--gpupool' in sys.argv, scale2='--scale2' in sys.argv, xr='--xr' in sys.argv or '--xr-x-art' in sys.argv, x_art='--xr-x-art' in sys.argv, amp='--amp' in sys.argv,
-                 wlan='--wlan' in sys.argv, gamut_srgb='--gamut-srgb' in sys.argv)
+                 wlan='--wlan' in sys.argv, gamut_srgb='--gamut-srgb' in sys.argv, bt_mac=scan_bt_mac(sys.argv[1:]))
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

@@ -1,3 +1,61 @@
+## 2026-12-08: verify + device-test Bluetooth patch `0180-sweet-bt-wcn3990`
+
+**State.** `xnu/patches/0180-sweet-bt-wcn3990.patch` + `tools/install-bt-fw.sh`
++ `tools/mkadt.py --bt-mac` added; host checks only; **not** built/CI/device;
+no flashing; don't touch 0013/0014/0015/0179; don't commit user files;
+firmware from `/media/rukozhop/data1/ios-sweet-data/bt_fw/` (`crbtfw*.tlv`,
+`crnv*.bin`, NOT `ap*`); patch source HakiOS `62e09f8` APSL-2.0; Linux GPL
+read not copied. Findings `docs/agent-progress/2026-12-08-sweet-bt-wcn3990-0180.md`.
+
+**1. Re-run checks.** `python3 tools/check-patch.py
+xnu/patches/0180-sweet-bt-wcn3990.patch`; `git apply --check` on fresh `~/cxnu`
+copy at post-0179 `295549c`, full series rebuild `0001..0180`, **not**
+hand-edited; `python3 tools/mkadt.py out.adt --bt-mac AA:BB:CC:DD:EE:FF`
+(or `--bt-mac` locally-administered); `tools/install-bt-fw.sh` (dry-run). 
+
+**2. CI.** `gh` workflow `xnu.yml`, full patch series incl `0180` (`gh run
+watch`, logs; **CI kernel build, not device**). `validate-repo.py` has 12 known
+pre-existing failures; only `check-patch` + `git apply` + `mkadt` + `install`
+checks are required. 
+
+**3. Firmware + DT (mounted root; confirm target + backup; no real MAC leaked;
+no protected partitions; `fastboot getvar product`=sweet).**
+```
+MNT=/mnt/iosroot tools/install-bt-fw.sh             # dry-run
+MNT=/mnt/iosroot tools/install-bt-fw.sh --install   # sha256; requires mountpoint
+```
+dest `private/var/local/fw/bt/`; keep `crbtfw*.tlv`/`crnv*.bin`; choose test
+or real locally-administered `mac-address-bluetooth0`. `sweetbt_fw=0` can test
+ROM first. 
+
+**4. Device `fastboot boot` (RAM only; rollback; explicit confirmation for
+anything destructive; flash nothing).** Build boot image with series + mkadt.
+- `sweetbt=-1` read GCC/pin/power; `SWEET BT`, `SWEET RPMH`.
+- `sweetbt=1` check `sweet_rpmh_bt_rails_on`, `sw-ctrl`, `GCC clocks on`,
+  `SE protocol is not UART`, `UART`, `answered`, `getver`, `product`,
+  `ROM version`, `patch version`; sampling/flow `16`/`32`, `CTS/RTS`;
+  `SW_CTRL`; `sw-ctrl`; `H4 event`.
+- `sweetbt=2` check `crbtfw21→20→11`/`crnv21→20→11`, `download mode`,
+  `segment refused`, `taken`, HCI Reset; `service "bluetooth"`; bluetoothd
+  `com.apple.uart.sk.bluetooth`, `os_channel`, Skywalk `board_bt`,
+  `com.apple.nexus.board_bt`, `mac-address-bluetooth0`, `H4BC`, version/scan/
+  pair/connect. `sweetbt_quirks=`, `sweetbt_fwdir=`, `sweetbt_rampatch=`,
+  `sweetbt_nvm=`. 
+- Check which WCN3990 (not `wcn3998`) + firmware rom match; `SW_CTRL`; `0xfc`
+  pulse; `0x04` vs `0x1e`; CTS/RTS. If bring-up stalls `root filesystem`, check
+  `/private/var/local/fw/bt`, filenames, sha256, logs. 
+
+**5. Record** `SWEET BT` logs (no serials/dumps/firmware in git; `logs/`
+gitignored), evidence level, failed step; `NOTES.md`, `PROJECT_STATE.md`,
+this file; commit only repo patch/scripts/docs. **Don't claim working.** 
+
+**Fallback previous 2026-12-07b prompt** (Wi-Fi `wland-4mb`, audio, blur,
+idle; unrelated to `0180`): see git history `docs/agent-progress/NEXT_PROMPT.md`
+or `docs/agent-progress/2026-12-07-wifi-audio-bt-blur-idle-triage.md`. 
+
+---
+*(previous content preserved below for reference; superseded by `0180`.)*
+
 ## 2026-12-07b: Wi-Fi restore `wland-4mb` + rmtfs + WPA; audio/BT `sweet_k6a`; `0026 sweetmetal_noblur=1`; idle `PreventUserIdleDisplaySleep`
 
 **Findings:** `docs/agent-progress/2026-12-07-wifi-audio-bt-blur-idle-triage.md`. Nothing built/flashed/device-verified. `logs/boot_latest` old; current `logs/boot_log`,`logs/wland.log`. d21c13c=state commit; tweaks `88b3095`. 
