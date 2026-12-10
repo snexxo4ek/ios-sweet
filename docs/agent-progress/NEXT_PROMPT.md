@@ -2,6 +2,9 @@
 
 **State.** `xnu/patches/0180-sweet-bt-wcn3990.patch` corrected (host-only:
 `check-patch.py` ok, `git apply --check` clean on `~/cxnu` @ `295549c`).
+A first CI build failed with two errors (`sweet_bt_host.c:701/711`, implicit
+`sweet_bt_publish`/`sweet_bt_unpublish`); the prototypes are now in
+`bsd/dev/sweet_bt.h` — the kernel still has to be rebuilt to confirm.
 `tools/sweet-root-tweaks.py` gained `apps()`. Findings for the 2026-12-09 boot:
 `NOTES.md` 2026-12-10 and the correction section at the top of
 `docs/agent-progress/2026-12-08-sweet-bt-wcn3990-0180.md`.

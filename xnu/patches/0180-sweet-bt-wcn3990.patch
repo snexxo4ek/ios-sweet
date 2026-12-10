@@ -1057,7 +1057,7 @@ new file mode 100644
 index 0000000..9f7f0d3
 --- /dev/null
 +++ b/bsd/dev/sweet_bt.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,28 @@
 +/*
 + * SWEET Bluetooth: the controller interface between bsd/dev/sweet_bt.c (a Qualcomm WCN3990 on the QUP GENI UART)
 + * and bsd/dev/sweet_bt_host.c (Darwin's bluetoothd), plus iokit's BoardBluetooth.
@@ -1076,6 +1076,11 @@ index 0000000..9f7f0d3
 +
 +/* Made in the order bluetoothd comes to it backwards; see sweet_bt_host.c. 0 when bluetoothd can find it. */
 +int sweet_bt_host_start(const struct sweet_bt_controller *controller);
++
++/* The IOService named "bluetooth" that bluetoothd looks for, made and taken away around a start:
++ * iokit/Kernel/arm/BoardBluetooth.cpp defines these with C linkage, bsd/dev/sweet_bt_host.c calls them. */
++int sweet_bt_publish(void);
++void sweet_bt_unpublish(void);
 +
 +/* Boot-arg `sweetbt=-1|1|2`; called at sweet_ufs_init(). */
 +void sweet_bt_init(void);
