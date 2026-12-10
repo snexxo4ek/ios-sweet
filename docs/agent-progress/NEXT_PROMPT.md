@@ -1,3 +1,70 @@
+## 2026-12-10b: the image that was booted is from 2026-12-08 and has no `0180` — rebuild the image from the `8c5ee31` artifact
+
+**State.** The last boot did not run the patched kernel. `shim/out/shim-boot.img`
+(mtime 2026-12-08 14:57:31 +03, built with `shim/out/payload-metal-bt.bin`) has
+**0** `sweetbt`/`SWEET BT`/`sweet_bt_init` strings; its `sweetepoch=1796731049`
+= 2026-12-08T11:57:31Z is launchd's first `2026-12-08 11:57:30` line. `0180`
+landed 14:12 MSK that day, `e89481a`'s CI failed and `8c5ee31`'s kernel was
+built 08:55 MSK on Dec 10 — so the image carried the Dec-5 kernel. The
+`8c5ee31` artifact itself is correct: `_sweet_bt_init` is called from
+`_sweet_ufs_rootdev` between `_sweet_wlan_smmu_start` and `_flame_wlan_init`
+(the two lines that do print), the gating matches the source, and
+`check-patch.py` is ok. **Do not "fix" 0180 again.** Evidence: `NOTES.md`
+2026-12-10b.
+
+**1. Build the image from the downloaded artifact** (no device write; this
+overwrites `shim/out/shim-boot.img`, the current RAM image):
+```
+ls -l /tmp/opencode/k/kernel.development.sweet   # sha256 c1897f88…4850
+tools/sweet-gpu-image.sh /tmp/opencode/k bt8c5ee31 "sweetbt=1"
+grep -a -c "sweetbt=%d: starting" shim/out/shim-boot.img   # must be 1, not 0
+```
+`sweetbt=1` and `2` are now the same path. Firmware is already installed under
+`/private/var/local/fw/bt/` (`crbtfw21.tlv`, `crnv21.bin`).
+
+**2. Boot it (`fastboot boot`, RAM only, user confirms) and capture the head**
+of the ring (`tools/sweet-log-pull.sh`, or cut the first 300 lines of
+`logs/boot_log.txt.bin`). Expected order: `sweetbt=1: starting` → `thread up:
+mode 1, firmware 1, firmware directory …` → `sw-ctrl GPIO73 …` → `GCC clocks
+on, SE source …` → `GENI_FW_REVISION_RO …` → `UART 115200 8N1 …` →
+`loopback` → `HCI_Reset`/`answered` → `product id … ROM version …` → firmware
+`crbtfw21.tlv` + `crnv21.bin` → `identification complete; the firmware taken`
+→ `sweet_bt_host_start()` / the `bluetooth` service. **Record the first missing
+line verbatim**; that line names the real bug. Only then touch the TLMM base
+(`0x3900000`/`0x3d0000` vs DTS `pinctrl@3400000`), and only that.
+
+**3. MobilePhone ("Звонки") — no drawable, not a launch failure.** The app is
+executed (:6936, :7826, no `CRASH`), but its window is a `525x1137 fmt
+0x52476841` ('RGhA' = RGBA16Float, 8 B a texel) surface wrapping client memory,
+and `RedwoodGPUUserClient::surfaceBuffer()` answers `0xe00002c7`
+(`kIOReturnUnsupported`), so CoreAnimation gets no drawable and `SWEET FPS`
+stays at 0 swaps / 0 presents. The cause of that format is the ADT: this image
+still declares `artwork-display-gamut = P3`, so MobileGestalt reports extended
+colour and CA asks for the half-float surface. One-change A/B on the same new
+kernel:
+```
+SWEET_GAMUT=srgb tools/sweet-gpu-image.sh /tmp/opencode/k bt8c5ee31 "sweetbt=1"
+```
+which writes `artwork-display-gamut = "sRGB"` as the reference does. If
+`0x52476841` still appears, the next step is 0087/0083 territory (add the
+format, or let `surfaceBuffer()` describe the wrapped mapping) — **not** before
+a log line proves which half of `s->memory == NULL || s->kernelAddress() == 0`
+is taken; create returned 0, which points at `kernelAddress()`, but that is
+inference.
+
+**4. Wi-Fi and icons are unchanged from the previous section** — `sudo
+tools/install-wifi-usbnet.sh` (never `--skip-rmtfs`) and
+`sudo tools/sweet-root-tweaks.py /mnt/iosroot` are still the pending steps.
+
+**Preserve.** No protected partitions/GPT; `userdata` writes with the user's
+confirmation; no dumps/serials/Apple artifacts or firmware in git (`logs/` is
+gitignored); do not commit untracked user files; no `reset --hard`/`clean -fd`;
+leave 0013/0014/0015/0176/0179 alone.
+
+---
+*(the 2026-12-10 section below assumed the booted kernel was `8c5ee31`; its
+"rebuild the kernel" step is done, keep the rest.)*
+
 ## 2026-12-10: boot the 0180 fix (`sweetbt=1` now hands over), reinstall `wland-4mb`, check `.app` icons
 
 **State.** `xnu/patches/0180-sweet-bt-wcn3990.patch` corrected (host-only:
