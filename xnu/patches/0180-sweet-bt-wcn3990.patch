@@ -16,7 +16,7 @@ new file mode 100644
 index 0000000..50fba3a
 --- /dev/null
 +++ b/bsd/dev/sweet_bt.c
-@@ -0,0 +1,1035 @@
+@@ -0,0 +1,1045 @@
 +/*
 + * Qualcomm Bluetooth on a QUP GENI UART: a WCN3990 on sweet (k6a, SM7150), SE3 at 0x88c000, pins GPIO38-41,
 + * power from the shared WCN3990 rails (PM6150/PM6150L ldoa10 + ldoc1/ldoc2/ldoc10), power-on pulse, H4 identification
@@ -80,11 +80,21 @@ index 0000000..50fba3a
 +#define BT_WRAPPER_SIZE 0x1000u
 +#define BT_GCC_PA       0x00100000u
 +#define BT_GCC_SIZE     0x60000u
-+#define BT_TLMM_SOUTH_PA 0x03d00000u    /* TLMM south; GPIO38-41 */
-+#define BT_TLMM_SOUTH_SIZE 0x300000u
-+#define BT_TLMM_NORTH_PA 0x03900000u    /* TLMM north; GPIO73 SW_CTRL */
-+#define BT_TLMM_NORTH_SIZE 0x300000u
-+#define BT_TLMM_PIN(n)  ((uint32_t)(n) * 0x1000u)
++/*
++ * TLMM is mapped only where the pins are. ml_io_map() allocates out of the kernel's io
++ * submap, which is 8 MiB in total (osfmk/arm/io_map.c: IO_MAP_SIZE), and its kmem_alloc
++ * carries KMA_NOFAIL, so asking for more than is left panics instead of failing. A 3 MiB
++ * window per block, twice, was 6 MiB of those 8: the first boot with sweetbt=1 stopped in
++ * kmem_alloc(io_submap, 3145728, KMA_NOFAIL|KMA_PAGEABLE|KMA_PERMANENT).
++ * GPIO38-41 sit at 0x26000..0x2a000 of the south block, GPIO73 at 0x49000 of the north.
++ */
++#define BT_TLMM_SOUTH_PA 0x03d26000u    /* 0x3d00000 + 38 * 0x1000 */
++#define BT_TLMM_SOUTH_SIZE 0x4000u      /* GPIO38, 39, 40, 41 */
++#define BT_TLMM_NORTH_PA 0x03949000u    /* 0x3900000 + 73 * 0x1000 */
++#define BT_TLMM_NORTH_SIZE 0x1000u      /* GPIO73 SW_CTRL */
++#define BT_TLMM_PIN(n)  ((uint32_t)(n) * 0x1000u)                   /* inside its block */
++#define BT_TLMM_SOUTH_OFF(n) (BT_TLMM_PIN(n) - BT_TLMM_PIN(38u))    /* inside the mapped window */
++#define BT_TLMM_NORTH_OFF(n) (BT_TLMM_PIN(n) - BT_TLMM_PIN(73u))
 +#define BT_PIN_CTS      38u             /* qup03 */
 +#define BT_PIN_RTS      39u
 +#define BT_PIN_TX       40u
@@ -192,19 +202,19 @@ index 0000000..50fba3a
 +	/* SW_CTRL (GPIO73, north): an output of the WCN3990 PMU, read only. */
 +	{
 +		uint32_t pin = BT_PIN_SW_CTRL;
-+		uint32_t off = BT_TLMM_PIN(pin);
++		uint32_t off = BT_TLMM_NORTH_OFF(pin);
 +		uint32_t cfg = rd(tlmm_north + off);
 +
 +		BTSAY("sw-ctrl GPIO%u mux %u pull %u level %u\n", pin, (cfg >> 2) & 0xfu, cfg & 3u,
 +		    rd(tlmm_north + off + 4u) & 1u);
 +	}
 +	for (unsigned i = 0; i < 200; i++) {    /* 200 ms maximum */
-+		if (rd(tlmm_north + BT_TLMM_PIN(BT_PIN_SW_CTRL) + 4u) & 1u) {
++		if (rd(tlmm_north + BT_TLMM_NORTH_OFF(BT_PIN_SW_CTRL) + 4u) & 1u) {
 +			break;
 +		}
 +		sleep_ms(1);
 +	}
-+	BTSAY("sw-ctrl %s after wait\n", (rd(tlmm_north + BT_TLMM_PIN(BT_PIN_SW_CTRL) + 4u) & 1u) ? "high" : "low");
++	BTSAY("sw-ctrl %s after wait\n", (rd(tlmm_north + BT_TLMM_NORTH_OFF(BT_PIN_SW_CTRL) + 4u) & 1u) ? "high" : "low");
 +	sleep_ms(100);
 +	return true;
 +}
@@ -276,7 +286,7 @@ index 0000000..50fba3a
 +static void
 +pin_mux(unsigned pin, unsigned pull, unsigned mux)
 +{
-+	uint32_t off = BT_TLMM_PIN(pin);
++	uint32_t off = BT_TLMM_SOUTH_OFF(pin);
 +	uint32_t cfg = rd(tlmm_south + off);
 +
 +	cfg &= ~(0x3u | (0xfu << 2) | (0x7u << 6));   /* clear pull + mux + drive, keep OE/input */
@@ -896,7 +906,7 @@ index 0000000..50fba3a
 +
 +	BTSAY("GCC votes %#x\n", rd(gcc + BT_GCC_VOTE));
 +	for (unsigned i = 0; i < 4; i++) {
-+		uint32_t off = BT_TLMM_PIN(pins[i]);
++		uint32_t off = BT_TLMM_SOUTH_OFF(pins[i]);
 +		uint32_t cfg = rd(tlmm_south + off);
 +
 +		BTSAY("gpio%u cfg %#x level %u\n", pins[i], cfg, rd(tlmm_south + off + 4u) & 1u);

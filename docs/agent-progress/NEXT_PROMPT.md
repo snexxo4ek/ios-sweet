@@ -1,3 +1,48 @@
+## 2026-12-10c: rebuild after the TLMM-window fix — the first `sweetbt=1` boot panicked in `ml_io_map`
+
+**State.** Kernel `8c5ee31` + `sweetbt=1` panicked at start:
+`kmem_alloc(0xfffffe100c304ad8, 3145728, 0x100021): failed with 3 @vm_kern.c:178`.
+`0x100021` = `KMA_NOFAIL|KMA_PAGEABLE|KMA_PERMANENT` = `io_map()`/`ml_io_map()`
+(`osfmk/arm/io_map.c`, `IO_MAP_SIZE` = **8 MiB** submap, `KMA_NOFAIL` turns the
+run-out into `__kmem_failed_panic` at `vm_kern.c:178`; 3 = `KERN_NO_SPACE`).
+0180 asked for **two 3 MiB TLMM windows** (GPIO38-41 south, GPIO73 north).
+Fixed in 0180: `BT_TLMM_SOUTH_PA 0x03d26000`/`0x4000` and
+`BT_TLMM_NORTH_PA 0x03949000`/`0x1000`, offsets via `BT_TLMM_SOUTH_OFF`/
+`BT_TLMM_NORTH_OFF`; total BT io-submap share 424 KiB. `check-patch.py` ok,
+`git apply --check` clean on `~/cxnu` @ `295549c`; **not built or booted**.
+
+**1. Rebuild on CI** (a local single-file test is not enough: the patch adds
+`bsd/dev/sweet_bt.c`, `sweet_bt_host.c`, `BoardBluetooth.cpp`). Push and watch
+`gh run list --workflow=xnu`; in the build log confirm `0180` is applied (no
+`Skipping patch ... 0180 ...`) and that `sweet_bt.o` + `sweet_bt_host.o` build.
+Then `strings kernel.development.sweet | grep 'sweetbt=%d: starting'` must find
+it (one line), and `llvm-nm | grep sweet_bt_init` must name the symbol.
+
+**2. Image + boot** (`fastboot boot`, RAM only, user confirms):
+```
+tools/sweet-gpu-image.sh <kernel-dir> bt-tlmm "sweetbt=1"
+```
+Capture the **head** of the ring. The panic must be gone and the first lines
+must be `SWEET BT: sweetbt=1: starting` → `thread up: mode 1, firmware 1, ...`
+→ `sw-ctrl GPIO73 mux ...` → `gpio38 cfg ... gpio39 ... gpio40 ... gpio41 ...`
+→ `GCC clocks on` → `GENI_FW_REVISION_RO ...` → `UART 115200 8N1 ...`.
+Record the first missing line verbatim. If `gpio38 cfg 0x0` (an unmapped page),
+the TLMM **base** is what is wrong (DTS `pinctrl@3400000` vs 0x3d00000/0x3900000)
+— change only that, with the log in hand.
+
+**3. Still pending from 2026-12-10b:** the MobilePhone `'RGhA'`/P3 A/B
+(`SWEET_GAMUT=srgb` on the image build), `sudo tools/install-wifi-usbnet.sh`
+(never `--skip-rmtfs`) and `sudo tools/sweet-root-tweaks.py /mnt/iosroot`.
+
+**Preserve.** No protected partitions/GPT; `userdata` writes only with the
+user's confirmation; no dumps/serials/Apple artifacts or firmware in git
+(`logs/` gitignored); don't commit untracked user files; no `reset --hard` /
+`clean -fd`; leave 0013/0014/0015/0176/0179 alone.
+
+---
+*(2026-12-10b below assumed the `8c5ee31` artifact could be booted as is; it
+now needs the rebuilt kernel.)*
+
 ## 2026-12-10b: the image that was booted is from 2026-12-08 and has no `0180` — rebuild the image from the `8c5ee31` artifact
 
 **State.** The last boot did not run the patched kernel. `shim/out/shim-boot.img`
