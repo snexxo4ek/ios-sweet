@@ -39,6 +39,10 @@ screen (image versions v8-v14 in NOTES.md):
   activation      mobileactivationd data ark seeded; the actual Activated state
                   comes from its Hactivation branch, selected by the /chosen
                   security-status properties in tools/mkadt.py
+  apps            third-party .app bundles dropped into /Applications/ are
+                  indexed: stale LaunchServices/FrontBoard/lsd caches are
+                  deleted so the next boot rescans, and (when the image has
+                  /usr/bin/uicache) a launchd job runs `uicache -a` at load
 """
 import glob, os, plistlib, shutil, subprocess, sys
 
@@ -108,6 +112,21 @@ DISABLED_EXTENSIONS = {
     '/System/Library/CoreServices/AegirProxyApp.app/PlugIns/AegirPoster.appex',
     '/Applications/PeopleViewService.app/PlugIns/LockScreenPeopleWidget_iOSExtension.appex',
 }
+
+# LaunchServices-lsd/FrontBoard/installd caches. They are derived data: deleting
+# them only makes the next boot rebuild the application list from /Applications/
+# (and from the system directories), which is what makes a side-loaded bundle
+# appear. Note that installd's staging directory is not touched: it is not a
+# cache of what is installed.
+APP_CACHE_PATHS = (
+    'private/var/mobile/Library/Caches/com.apple.mobile.installation.plist',
+    'private/var/mobile/Library/Caches/com.apple.LaunchServices',
+    'private/var/mobile/Library/Caches/com.apple.lsd',
+    'private/var/mobile/Library/LaunchServices',
+    'private/var/mobile/Library/MobileInstallation/LastLaunchServicesMap.plist',
+    'private/var/mobile/Library/FrontBoard',
+    'private/var/installd/Library/Caches',
+)
 
 
 def launchd(root):
@@ -253,6 +272,94 @@ def static_wallpaper(root):
           'not .cpbitmap; runtime restoreDefaultWallpaper separate)')
 
 
+def apps(root):
+    """Make iOS index the .app bundles copied into /Applications/.
+
+    SpringBoard does not scan /Applications itself: LaunchServices (lsd) and
+    FrontBoard build the application list from that directory and hand it to
+    SpringBoard. On a real device installd/uicache tell lsd to rescan; on this
+    port nothing does, so an app that is present on disk never gets an icon.
+
+    Two independent steps, both safe to repeat:
+      1. delete the caches lsd/FrontBoard/installd rebuild from scratch, so the
+         first boot after this pass performs a full scan (no code signing here,
+         so every bundle in /Applications/ is picked up);
+      2. add an org.ios-sweet.uicache launchd job running `/usr/bin/uicache -a`
+         at load, but only when that binary is actually in the image: a job
+         pointing at a missing path would crash-loop like bluetoothd does.
+
+    Neither step is device-verified; the boot log must show the app's exec or
+    its icon. Deleting the caches costs one slower first boot.
+    """
+    removed = []
+    for rel in APP_CACHE_PATHS:
+        path = os.path.join(root, rel)
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+            removed.append(rel)
+        elif os.path.exists(path):
+            try:
+                os.unlink(path)
+                removed.append(rel)
+            except OSError as ex:
+                print(f'apps: cannot delete {rel}: {ex}')
+    print(f'apps: {len(removed)} LaunchServices/FrontBoard cache(s) cleared'
+          + (': ' + ', '.join(removed) if removed else ''))
+
+    # Bundle ownership: iOS-third-party apps in /Applications are root:wheel.
+    base = os.path.join(root, 'Applications')
+    if os.path.isdir(base):
+        fixed = 0
+        for name in sorted(os.listdir(base)):
+            if not name.endswith('.app'):
+                continue
+            bundle = os.path.join(base, name)
+            try:
+                st = os.lstat(bundle)
+                if st.st_uid != 0 or st.st_gid != 0:
+                    os.chown(bundle, 0, 0)
+                    fixed += 1
+                if st.st_mode & 0o777 != 0o755:
+                    os.chmod(bundle, 0o755)
+                    fixed += 1
+            except OSError as ex:
+                print(f'apps: cannot fix ownership of {name}: {ex}')
+        print(f'apps: /Applications has {sum(n.endswith(".app") for n in os.listdir(base))} bundle(s), {fixed} fixed')
+
+    uicache = os.path.join(root, 'usr/bin/uicache')
+    path = os.path.join(root, 'System/Library/xpc/launchd.plist')
+    st = os.stat(path)
+    plist = load(path)
+    jobs = plist['LaunchDaemons']
+    key = '/System/Library/LaunchDaemons/org.ios-sweet.uicache.plist'
+    stale = [k for k, j in jobs.items() if j.get('Label') == 'org.ios-sweet.uicache']
+    if not os.path.exists(uicache):
+        if stale:
+            for k in stale:
+                del jobs[k]
+            save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
+            print('apps: /usr/bin/uicache is gone; removed the org.ios-sweet.uicache job so it cannot crash-loop')
+        else:
+            print('apps: no /usr/bin/uicache in this image; only the cache reset was done '
+                  '(copy uicache there to enable the launchd job)')
+        return
+    job = {
+        'Label': 'org.ios-sweet.uicache',
+        'ProgramArguments': ['/usr/bin/uicache', '-a'],
+        'RunAtLoad': True,
+        'UserName': 'root',
+        'EnvironmentVariables': {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'},
+    }
+    if stale == [key] and jobs[key] == job:
+        print('apps: org.ios-sweet.uicache already present and current')
+        return
+    for k in stale:
+        del jobs[k]
+    jobs[key] = job
+    save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
+    print('apps: added launchd job org.ios-sweet.uicache (/usr/bin/uicache -a at load)')
+
+
 def main():
     if len(sys.argv) != 2 or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
         sys.exit(__doc__)
@@ -261,6 +368,7 @@ def main():
     containers(root)
     activation(root)
     audio(root)
+    apps(root)
     wallpaper(root)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,

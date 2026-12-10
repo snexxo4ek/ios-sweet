@@ -16,7 +16,7 @@ new file mode 100644
 index 0000000..50fba3a
 --- /dev/null
 +++ b/bsd/dev/sweet_bt.c
-@@ -0,0 +1,1025 @@
+@@ -0,0 +1,1035 @@
 +/*
 + * Qualcomm Bluetooth on a QUP GENI UART: a WCN3990 on sweet (k6a, SM7150), SE3 at 0x88c000, pins GPIO38-41,
 + * power from the shared WCN3990 rails (PM6150/PM6150L ldoa10 + ldoc1/ldoc2/ldoc10), power-on pulse, H4 identification
@@ -26,9 +26,11 @@ index 0000000..50fba3a
 + * without it it runs what its ROM has (sweetbt_fw=0).
 + *
 + * Boot args:
-+ *   sweetbt=-1   read and log only; sweetbt=1 power, UART and HCI identification; sweetbt=2 then firmware + Darwin;
++ *   sweetbt=-1   read and log only; sweetbt=1|2 power, UART, HCI identification, then firmware + Darwin (1 and 2 are
++ *                the same here: a boot with 1 alone used to stop before the handover, leaving bluetoothd with no
++ *                "bluetooth" service and re-execing it forever);
 + *   sweetbt=0 / absent  off.
-+ *   sweetbt_fw=0            sweetbt=2 without the firmware files (the controller runs its ROM)
++ *   sweetbt_fw=0            sweetbt=1|2 without the firmware files (the controller runs its ROM)
 + *   sweetbt_quirks=BITS    sweet_bt_host.c (default BT_Q_DEFAULT)
 + *   sweetbt_fwdir=DIR      directory in the root filesystem (default /private/var/local/fw/bt)
 + *   sweetbt_rampatch=NAME  patch file name, instead of crbtfw21.tlv / crbtfw20.tlv / crbtfw11.tlv
@@ -937,9 +939,10 @@ index 0000000..50fba3a
 +	static const uint8_t getver[] = { 1, 0, 0xfc, 1, 0x19 };
 +
 +	(void)PE_parse_boot_argn("sweetbt", &mode, sizeof(mode));
-+	/* sweetbt_fw=0: at sweetbt=2, the controller handed over as its ROM runs, without the firmware in
++	/* sweetbt_fw=0: at sweetbt=1|2, the controller handed over as its ROM runs, without the firmware in
 +	 * /private/var/local/fw/bt/ */
 +	(void)PE_parse_boot_argn("sweetbt_fw", &fw, sizeof(fw));
++	BTSAY("thread up: mode %d, firmware %d, firmware directory %s\n", mode, fw, fw_dir());
 +
 +	se = ml_io_map(BT_SE_PA, BT_SE_SIZE);
 +	wrapper = ml_io_map(BT_WRAPPER_PA, BT_WRAPPER_SIZE);
@@ -996,7 +999,7 @@ index 0000000..50fba3a
 +	if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
 +		goto failed;
 +	}
-+	if (mode == 2 && fw) {
++	if (fw) {
 +		if (!wait_root(60)) {
 +			BTSAY("no root filesystem; no firmware\n");
 +			goto failed;
@@ -1007,9 +1010,9 @@ index 0000000..50fba3a
 +		}
 +		BTSAY("identification complete; the firmware taken\n");
 +	} else {
-+		BTSAY("identification complete; no firmware downloaded%s\n", mode != 2 ? "" : " (sweetbt_fw=0)");
++		BTSAY("identification complete; no firmware downloaded (sweetbt_fw=0)\n");
 +	}
-+	if (mode == 2) {
++	if (mode >= 1) {
 +		int error = sweet_bt_host_start(&qualcomm_uart);
 +
 +		if (error != 0) {
@@ -1032,11 +1035,18 @@ index 0000000..50fba3a
 +	int mode = 0;
 +	thread_t thread;
 +
-+	/* sweetbt=-1 read and log only; sweetbt=1 power, UART, HCI identification; sweetbt=2 then firmware + Darwin;
-+	 * sweetbt=0/absent off. */
-+	if (!PE_parse_boot_argn("sweetbt", &mode, sizeof(mode)) || (mode != -1 && mode != 1 && mode != 2)) {
++	/* sweetbt=-1 read and log only; sweetbt=1|2 power, UART, HCI identification, firmware, Darwin;
++	 * sweetbt=0/absent off. Said first: with no line at all in the log we could not tell an absent argument from
++	 * a driver that never ran (see the 2026-12-09 boot: 1,342 "exec bluetoothd", no "SWEET BT"). */
++	if (!PE_parse_boot_argn("sweetbt", &mode, sizeof(mode))) {
++		BTSAY("sweetbt not set: off (sweetbt=-1|1|2 to enable)\n");
 +		return;
 +	}
++	if (mode != -1 && mode != 1 && mode != 2) {
++		BTSAY("sweetbt=%d is not -1, 1 or 2: off\n", mode);
++		return;
++	}
++	BTSAY("sweetbt=%d: starting\n", mode);
 +	if (kernel_thread_start(sweet_bt_thread, NULL, &thread) == KERN_SUCCESS) {
 +		thread_deallocate(thread);
 +	}
