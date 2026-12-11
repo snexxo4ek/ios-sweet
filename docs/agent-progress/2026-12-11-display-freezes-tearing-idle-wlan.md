@@ -164,6 +164,24 @@ tested; today the saving is host-side (1 kHz poll loop -> 50 Hz, no scans).
   `SWEETIDLE=N`.
 - `tools/sweet-root-tweaks.py` — one unverified idle key instead of seven.
 
+## 7. Build
+
+CI `xnu` run 48712444488 @ `85afed5` (2026-12-11) is green: artifact `xnu-kernel`
+sha256 `a7a0cb85f2a17d5c59324654ad113230ff0df3f71934e13a28aeaa4d1ce31854`, and
+`strings` finds `sweetidle`, `kern.sweet_wlan_sleep`, `SWEET IDLE`, `SWEET POWER: wlan
+%s`, `sweetbt=%d: starting`.
+
+Image: `SWEETIDLE=30 tools/sweet-gpu-image.sh /tmp/opencode/k2 bt-flip-idle "sweetbt=1"`
+→ `shim/out/shim-boot-bt-flip-idle.img`, sha256
+`7a306581734bbd2fdea7760a5ebaf41479bdd925387a452cbd67e3361fd47bca`, `RAMDISK MATCH`,
+boot-args end `sweetfbflip=1 sweetidle=30 sweetbt=1`. Not booted.
+
+Building it exposed a script bug: since `7dcbb87`,
+`SHIM_CFLAGS_GPU="… $([ "${SWEET_CPUMAX:-0}" = 1 ] && echo -DSHIM_CPUMAX)"` is an
+assignment whose exit status is the failed `[`, so `set -e` aborted the script before
+`rm`/`build.sh` and `tools/sweet-gpu-image.sh` could not build anything. Fixed with an
+`if` (commit 2026-12-11).
+
 ## Open
 
 - The five 4–5 s stalls with `0 presents` and `GPU request in flight 0 ms` are not

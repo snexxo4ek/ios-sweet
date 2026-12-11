@@ -30,7 +30,13 @@ python3 -I tools/mkpayload.py "$K/kernel.development.sweet" shim/out/sweet-gpupo
 # SHIM_GPUBOOT (+SHIM_GPUPROBE, auto-added by shim/build.sh) MUST actually
 # power Adreno 618 before XNU; do NOT swallow shim build errors with `|| true`
 # (that would cp a stale shim-boot.img built without SHIM_GPUBOOT).
-SHIM_CFLAGS_GPU="-DSHIM_GPUPROBE -DSHIM_GPUBOOT $([ "${SWEET_CPUMAX:-0}" = 1 ] && echo -DSHIM_CPUMAX)"
+SHIM_CFLAGS_GPU="-DSHIM_GPUPROBE -DSHIM_GPUBOOT"
+# No command substitution in an assignment under `set -e`: when SWEET_CPUMAX is
+# not 1 the `[` fails and the assignment itself becomes the failing command, so
+# the script stopped right here and never built an image (seen 2026-12-11).
+if [ "${SWEET_CPUMAX:-0}" = 1 ]; then
+	SHIM_CFLAGS_GPU="$SHIM_CFLAGS_GPU -DSHIM_CPUMAX"
+fi
 rm -f shim/out/shim-boot.img "shim/out/shim-boot-$T.img"
 (cd shim && SHIM_CFLAGS="$SHIM_CFLAGS_GPU" ./build.sh "../shim/out/payload-$T.bin" 2>&1 | grep -E 'warning|error' || true)
 # `|| true` above is only for grep's exit code; build.sh has set -euo pipefail,
