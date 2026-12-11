@@ -145,7 +145,7 @@ index 24dcd93..2ac203c 100644
  
  	/* 0097: a thread that says what the display and the GPU did, once a second. */
  	fStatWindow = mach_absolute_time();
-@@ -1351,6 +1371,67 @@ AppleCLCD::statsReport(void)
+@@ -1351,6 +1371,73 @@ AppleCLCD::statsReport(void)
  				}
  			}
  		}
@@ -171,14 +171,20 @@ index 24dcd93..2ac203c 100644
 +		if (fIdleSeconds != 0) {
 +			static uint64_t idle_last;
 +			static uint32_t idle_touches;
++			static bool idle_armed;
 +			uint32_t idle_t = sweet_hid_touches;
 +			if (fPowerOff || idle_last == 0) {
 +				idle_last = now;                /* the count starts at the display-on edge */
 +				idle_touches = idle_t;
++				/* 0182a: not armed until a frame has been presented in this display-on interval.
++				 * At boot the panel shows the logo and nothing swaps, so the timer fired 30 s in
++				 * and its power-key tap put the panel to sleep during startup (2026-12-11). */
++				idle_armed = false;
 +			} else if (swaps != 0 || idle_t != idle_touches) {
 +				idle_last = now;
 +				idle_touches = idle_t;
-+			} else {
++				idle_armed = true;
++			} else if (idle_armed) {
 +				uint64_t idle_ns = 0;
 +				absolutetime_to_nanoseconds(now - idle_last, &idle_ns);
 +				if (idle_ns >= (uint64_t)fIdleSeconds * NSEC_PER_SEC) {
