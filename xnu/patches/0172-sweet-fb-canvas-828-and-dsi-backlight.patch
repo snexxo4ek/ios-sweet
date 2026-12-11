@@ -485,7 +485,7 @@ Subject: [PATCH 0172] sweet: iPhone XR class 828x1792 @2x canvas (ADT canvas or 
  			job.dst = draw + (uint64_t)dy * fRowBytes + (uint64_t)dx * 4;       /* 0170: the buffer on screen */
  			job.srcRowBytes = s->bytesPerRow;
 diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
-index 7c4da20..952e8fe 100644
+index dccfa08..6c27a7e 100644
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp
 @@ -372,6 +372,7 @@ private:
@@ -521,7 +521,7 @@ index 7c4da20..952e8fe 100644
  	/* The digitizer covers the main display (backboardd maps it 1:1). */
  	setProperty("DisplayIntegrated", kOSBooleanTrue);
  	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
-@@ -500,9 +509,12 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+@@ -502,9 +511,12 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
  	IOLockLock(fLock);
  	bool was = fDown[finger];
  	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
@@ -536,16 +536,7 @@ index 7c4da20..952e8fe 100644
  	    : (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
  	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
  	if (was == down && !moved) {
-@@ -509,14 +521,15 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
- 	IOLockUnlock(fLock);
- 	return;
- 	}
- 	if (!was && down) {
- 		/*
- 		 * Edge test in presented frames, not in panel pixels: a scaled
- 		 * canvas is 750x1624 inside the 1080x2400 panel (0129), so map
- 		 * x,y exactly the way the event coordinates are mapped below.
- 		 * Comparing raw panel x with fLogicalW put the edge band at
+@@ -520,8 +532,9 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
  		 * x=701 and y=1575, i.e. the whole right and bottom third of
  		 * the screen carried kIOHIDDigitizerEventFromEdgeTip.
  		 */
@@ -554,3 +545,6 @@ index 7c4da20..952e8fe 100644
 +		/* 0172: the 828x1792 crop is 11,0 806x1792, same inverse as nx/ny. */
 +		int lx = fScale828 ? 11 + x * 806 / 1080 : fScale ? 15 + x * 720 / 1080 : x + fOffX;
 +		int ly = fScale828 ? y * 1792 / 2400 : fScale ? 12 + y * 1600 / 2400 : y + fOffY;
+ 		fEdge[finger] = lx < SWEET_TOUCH_EDGE_PX || lx > fLogicalW - 1 - SWEET_TOUCH_EDGE_PX ||
+ 		    ly < SWEET_TOUCH_EDGE_PX || ly > fLogicalH - 1 - SWEET_TOUCH_EDGE_PX;
+ 	} else if (!down) {
