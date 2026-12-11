@@ -15,6 +15,9 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
+      runner:
+        description: runner label (macos-15 = arm64, macos-15-intel = x86_64)
+        default: macos-15
   push:
     branches: [main]
     paths:
@@ -36,9 +39,10 @@ jobs:
   build:
     # macos-14 (Xcode 15) is retired on 2026-11-02; Xcode 16's iig emits
     # IORPC.kernelContent, which patch 0085 (from ios-flame 0082) adds to xnu-8796.
-    # macos-15 arm64 capacity is constrained (jobs die before a runner is assigned);
-    # macos-15-intel has the same Xcode 16 and cross-compiles the arm64 kernel.
-    runs-on: macos-15-intel
+    # macos-15 (arm64) and macos-15-intel (x86_64) both have Xcode 16 and build the
+    # arm64 kernel; the input lets us switch when one pool is queued (2026-12-11:
+    # macos-15-intel sat Pending for minutes, so arm64 is the default now).
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
