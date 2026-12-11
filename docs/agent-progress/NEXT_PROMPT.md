@@ -1,42 +1,55 @@
-## 2026-12-11: flip on by default, kernel idle timer and wland sleep written — build and boot them
+## 2026-12-11b: Wi-Fi never comes up, the present path waits on the GPU, idle fires during boot
 
-**State.** CI `xnu` run 48712444488 @ `85afed5` succeeded; artifact `xnu-kernel` sha256
-`a7a0cb85…31854` carries `sweetidle`, `kern.sweet_wlan_sleep`, `SWEET IDLE` and 0180's
-`sweetbt=%d: starting`. The first image (`7a306581…`, boot-args without the Metal flags)
-booted to a **black screen** (`logs/boot_log.txt`): GPU up, 0 `SWEET METAL: discovery`,
-0 `Metal device allowed`, 61 swaps in 279 `SWEET FPS` lines. The script only writes its own
-args plus `EXTRA`, and its `SWEET_SCALE` default is 3 (canvas 1125x2436). Rebuilt with the
-exact `boot_safari_ok.txt` args, `SWEET_SCALE=2 SWEETFB_HZ=60 SWEETIDLE=30`:
-`shim/out/shim-boot-bt-flip-idle2.img` sha256 `b9e32c3a…0fa11`, `RAMDISK MATCH`, ADT
-canvas 750x1624. **Not booted yet.** (`tools/sweet-gpu-image.sh` also had a `set -e` bug
-from `7dcbb87` that stopped it before `rm`/`build.sh`; fixed.)
+**State.** `bt-flip-idle2` booted (`logs/boot_log.txt`, `sweetepoch=1796985522`): the black
+screen is gone (Metal discovery + `Metal device allowed` + 335 `redwoodmetal`), `SWEET FLIP:
+on`, 305 flips, 0 timeouts/underruns, `SWEET FREEZE` 0, canvas 750x1624. **Wi-Fi is dead**
+and the UI lags.
 
-**1. Boot it** (RAM only, user confirms; nothing is written to a partition):
+- Wi-Fi: `logs/wland_4mb.log` (this boot; `logs/wland.log` is the 2026-12-05 2 MiB run) —
+  modem boots, cell up, WLFW `0x47` up at 17.3 s, `tms/pdr_enabled -> 1`, `kernel/elf_loader
+  -> 1`, but `msm/modem/wlan_pd` is `0x7fffffff (uninit)` at 20.1 s, no `wlanmdsp.mbn` tftp
+  read, and 0014's watchdog (`radio not up within 30000 ms; deep sleep sleep(60)`) stops
+  everything at 30.4 s. Kernel: no `flame wlan: the radio is up` in ~228 s (working boot:
+  49 s). Two changes since the working boot: 0180's BT ran for the first time (shared
+  WCN3990 rails voted, `sw-ctrl low after wait`, 4 x HCI_Reset timeout, thread stops) and
+  wland went 2 MiB -> 4 MiB.
+- Lag: 21.2 presents per active second wait for the GPU (working boot 4.0), 20.5 presents/s
+  vs 35.9, GPU busy 31 % vs 19 %, `exec` 1582 us vs 1251 us; the copy is unchanged
+  (4.8–5.1 ms). `sweetfbflip=1` is the only new element inside that path.
+- 0182's idle timer fires 30 s into boot (`swaps == 0` while the logo is up, line 521) and
+  its injected power key later puts the panel to sleep at line 1624.
+
+**1. Boot the no-BT image** (RAM only, user confirms; nothing is written to a partition):
 ```
-fastboot boot shim/out/shim-boot-bt-flip-idle2.img
+fastboot boot shim/out/shim-boot-bt-flip-idle3.img
 ```
-In the ring, in this order:
+sha256 `47732855ca77e35db5d03b7498ff8aee03ad673497b4a2396ad09b0ae10e419f`, `RAMDISK MATCH`,
+identical boot-args to `bt-flip-idle2` except that `sweetbt` is absent. In the ring:
 
-- `SWEET METAL: discovery properties published (sweetmetal)` and `Metal device allowed`
-  for backboardd/SpringBoard (their absence is exactly the black screen of 2026-12-11);
-- `SWEET FB: device tree canvas 750x1624 … scaled to the panel`, then `SWEET FLIP: on`;
-- `SWEET FB: display off: 4 fade steps` at start; with `sweetfbflip=1` `SWEET FLIP` must
-  show `on=1` and a rising `flips=` count (if `flips=0` with `guard: INTF_1 line counter
-  not enabled`, the canvas is not the scaled one);
-- after 30 s of a screen with no touch: `SWEET IDLE: no touch and no frame for 30 s:
-  power key`, then `SWEET FB: display off` **without** a `SWEET KEYS` line before it;
-- 150 s later: `SWEET POWER: display off for 150 s: wland may sleep the radio` and
-  `SWEET POWER: wlan may sleep (kern.sweet_wlan_sleep=1)`;
-- wake by touch/button: `SWEET POWER: wlan must wake (kern.sweet_wlan_sleep=0)` before the
-  first `SWEET FPS` with presents;
-- `SWEET FREEZE` count: the off-interval dumps must be gone; the five 4–5 s stalls of the
-  2026-12-10 boot (touch reports, `GPU request in flight 0 ms`) may remain — report them,
-  do not call them flip regressions.
+- `SWEET METAL: discovery properties published` + `Metal device allowed` (else the image is
+  wrong again);
+- **no** `SWEET BT:` line at all (that is the point: 0180 off);
+- `flame wlan: /dev/wlan ready`, then — the decisive line — `flame wlan: the radio is up
+  (…)` and `net: the link (wcn3990) is up`, and `logs/wland_4mb.log` must show
+  `tftp: read … wlanmdsp.mbn`, `servreg: … state` no longer `uninit`, and no
+  `0014: Wi-Fi radio not up within 30000 ms`;
+- if the radio is still absent, the 4 MiB wland (0013/0014/0015) is the cause, not BT:
+  reinstall the 2 MiB build that worked on 2026-12-10 and add logging around
+  `wlfw_start()`.
 
-**2. User's eyes, same boot.** Tearing and smoothness with `sweetfbflip=1`; the lock
-screen after 30 s; Wi-Fi still associated after unlock.
+**2. Then the lag A/B.** Same image, next boot, `SWEETFBFLIP=0` (everything else equal):
+if the GPU waits drop back to ~4/s and presents/s rise, 0170's flip is what serializes the
+present path on this root, and it should go back to opt-in (`SWEETFBFLIP=0` default) until
+the guard can be enabled (line counter off = `guard off`).
 
-**3. wland half: written, not built (separate CI).**
+**3. Fix 0182 before the next CI run.** Arm `idle_last` only after the first present of the
+display-on interval (a `presents != 0` seen since `fPowerOff` went 0), so the timer cannot
+turn the panel off during boot. Also consider `sweetidle` >= 60 in the test images.
+
+**4. User's eyes, same boot.** Smoothness vs the previous boot; whether the panel stays on
+while the user reads; whether Wi-Fi rejoins by itself.
+
+**5. wland half: written, not built (separate CI).**
 `userspace/wifi/wland-4mb/0016-sweet-wlan-quiet-after-display-off.patch` (46 added lines)
 reads `kern.sweet_wlan_sleep` once a second; while 1 it polls the glink rings every 20 ms
 instead of 1 ms and does no scans, and on wake it rescans. It applies cleanly on a fresh
@@ -50,9 +63,11 @@ then `0016: display on, back to work ...` with 0182. This quiets the daemon (1 k
 loop -> 50 Hz, no scans); it does **not** suspend the WCN3990 firmware, which needs a WMI
 PDEV_SUSPEND path this donor does not have.
 
-**4. Keep the BT bring-up pending from 2026-12-10c** (same boot can cover both): the
-TLMM-window fix in 0180 must end the `ml_io_map` panic and print the `SWEET BT: sweetbt=1:
-starting` sequence — first missing line verbatim decides the next step. Still pending:
+**6. Still pending from 2026-12-10b/c.** `SWEET_GAMUT=srgb` A/B for MobilePhone,
+`sudo tools/install-wifi-usbnet.sh` (never `--skip-rmtfs`), `sudo tools/sweet-root-tweaks.py
+/mnt/iosroot`, and the BT bring-up itself (0180 now reaches `sending HCI_Reset` and times
+out 4 x 500 ms; the chip's `SW_CTRL` never goes high, so the rails/UART power-on sequence
+is the next thing to read, not the HCI layer).
 `SWEET_GAMUT=srgb` A/B for MobilePhone, `sudo tools/install-wifi-usbnet.sh` (never
 `--skip-rmtfs`), `sudo tools/sweet-root-tweaks.py /mnt/iosroot`.
 
