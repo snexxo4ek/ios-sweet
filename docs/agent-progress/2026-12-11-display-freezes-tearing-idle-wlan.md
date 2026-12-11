@@ -174,7 +174,20 @@ sha256 `a7a0cb85f2a17d5c59324654ad113230ff0df3f71934e13a28aeaa4d1ce31854`, and
 Image: `SWEETIDLE=30 tools/sweet-gpu-image.sh /tmp/opencode/k2 bt-flip-idle "sweetbt=1"`
 → `shim/out/shim-boot-bt-flip-idle.img`, sha256
 `7a306581734bbd2fdea7760a5ebaf41479bdd925387a452cbd67e3361fd47bca`, `RAMDISK MATCH`,
-boot-args end `sweetfbflip=1 sweetidle=30 sweetbt=1`. Not booted.
+boot-args end `sweetfbflip=1 sweetidle=30 sweetbt=1`. Booted: `logs/boot_log.txt`
+(identical to `logs/boot_2026-12-11_idle.txt`) — **black screen, no Apple logo**, and it
+is an image problem, not a kernel one: the GPU came up (`GPU ALIVE UNDER XNU`,
+`Adreno 618 handed to RedwoodGPU`) but the log has 61 swaps in 279 `SWEET FPS` lines
+(23541 in `boot_safari_ok.txt`), **0** `SWEET METAL: discovery properties published`,
+**0** `Metal device allowed`, **0** `redwoodmetal[...]`. `sweet-gpu-image.sh` writes only
+its own fixed boot-args plus `EXTRA`, so `"sweetbt=1"` silently dropped the working
+boot's `sweetmetal=1 metal_profile=1 sweetmetal_procs=backboardd,SpringBoard ...`, and
+`SWEET_SCALE` defaults to 3 (canvas 1125x2436) while the working boot had `SWEET_SCALE=2`
+(750x1624). Without the Metal discovery properties + allowlist the framework does not
+load RedwoodMetal; without `fScale` 0170 cannot flip at all (log: `flips=0`, `SWEET
+FLIP: guard: INTF_1 line counter not enabled (0)`). Rebuilt with `SWEET_SCALE=2
+SWEETFB_HZ=60 SWEETIDLE=30` and the `boot_safari_ok.txt` args + `sweetbt=1`:
+`shim/out/shim-boot-bt-flip-idle2.img` sha256 `b9e32c3a…0fa11`, ADT canvas 750/1624.
 
 Building it exposed a script bug: since `7dcbb87`,
 `SHIM_CFLAGS_GPU="… $([ "${SWEET_CPUMAX:-0}" = 1 ] && echo -DSHIM_CPUMAX)"` is an

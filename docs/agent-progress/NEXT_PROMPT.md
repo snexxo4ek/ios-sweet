@@ -2,20 +2,27 @@
 
 **State.** CI `xnu` run 48712444488 @ `85afed5` succeeded; artifact `xnu-kernel` sha256
 `a7a0cb85…31854` carries `sweetidle`, `kern.sweet_wlan_sleep`, `SWEET IDLE` and 0180's
-`sweetbt=%d: starting`. The image is built and waiting:
-`shim/out/shim-boot-bt-flip-idle.img` sha256 `7a306581…47bca`, boot-args end
-`sweetfbflip=1 sweetidle=30 sweetbt=1`, `RAMDISK MATCH`. **Not booted.** (`tools/sweet-gpu-image.sh`
-also had a `set -e` bug from `7dcbb87` that stopped it before `rm`/`build.sh`; fixed.)
+`sweetbt=%d: starting`. The first image (`7a306581…`, boot-args without the Metal flags)
+booted to a **black screen** (`logs/boot_log.txt`): GPU up, 0 `SWEET METAL: discovery`,
+0 `Metal device allowed`, 61 swaps in 279 `SWEET FPS` lines. The script only writes its own
+args plus `EXTRA`, and its `SWEET_SCALE` default is 3 (canvas 1125x2436). Rebuilt with the
+exact `boot_safari_ok.txt` args, `SWEET_SCALE=2 SWEETFB_HZ=60 SWEETIDLE=30`:
+`shim/out/shim-boot-bt-flip-idle2.img` sha256 `b9e32c3a…0fa11`, `RAMDISK MATCH`, ADT
+canvas 750x1624. **Not booted yet.** (`tools/sweet-gpu-image.sh` also had a `set -e` bug
+from `7dcbb87` that stopped it before `rm`/`build.sh`; fixed.)
 
 **1. Boot it** (RAM only, user confirms; nothing is written to a partition):
 ```
-fastboot boot shim/out/shim-boot-bt-flip-idle.img
+fastboot boot shim/out/shim-boot-bt-flip-idle2.img
 ```
 In the ring, in this order:
 
-- `SWEET FB: display off: 4 fade steps` at start, and **no** `SWEET FLIP: on` unless 0170
-  is in (with `sweetfbflip=1` the artifact must print it — if the flag is unknown, the
-  image is old, as on 2026-12-10);
+- `SWEET METAL: discovery properties published (sweetmetal)` and `Metal device allowed`
+  for backboardd/SpringBoard (their absence is exactly the black screen of 2026-12-11);
+- `SWEET FB: device tree canvas 750x1624 … scaled to the panel`, then `SWEET FLIP: on`;
+- `SWEET FB: display off: 4 fade steps` at start; with `sweetfbflip=1` `SWEET FLIP` must
+  show `on=1` and a rising `flips=` count (if `flips=0` with `guard: INTF_1 line counter
+  not enabled`, the canvas is not the scaled one);
 - after 30 s of a screen with no touch: `SWEET IDLE: no touch and no frame for 30 s:
   power key`, then `SWEET FB: display off` **without** a `SWEET KEYS` line before it;
 - 150 s later: `SWEET POWER: display off for 150 s: wland may sleep the radio` and
