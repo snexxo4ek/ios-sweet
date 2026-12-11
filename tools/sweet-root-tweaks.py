@@ -421,16 +421,24 @@ def main():
     clear_pref_keys(root, '.GlobalPreferences', SB_RDAR_KEYS, SB_RDAR_DISABLED)
     merge_pref(root, 'com.apple.UIKit', {'UIStatusBarShowBuildVersion': False})
     merge_pref(root, 'GlobalPreferences', {k: False for k in SB_RDAR_KEYS})
-    # --- Idle auto-off (UNVERIFIED key names; does not implement idle) ------
-    # We can't prove idle-timer isn't holding `PreventUserIdleDisplaySleep`
-    # (no log lines; `SWEET Sandbox`, not IOKit assertion dumps). Set iOS
-    # auto-lock idle keys to 30 s as a hint; actual auto-dim/off still needs a
-    # device `ioreg -n IOPMrootDomain` + idle-event trace. NOT added: kernel
-    # idle watchdog (activity tracking not proven) or PSCI CPU_OFF.
-    merge_pref(root, 'com.apple.springboard', {
-        'AutoLockTime': 30, 'AutoLockType': 0,
-        'SBIdleTimeBeforeDimming': 30, 'SBIdleTimeBeforeAutoLock': 30,
-        'SBIdleTime': 30, 'SBDimTime': 30, 'ScreenAutoLockTime': 30})
+    # --- Idle auto-off -----------------------------------------------------
+    # logs/boot_safari_ok.txt (2026-12-10) settles the question this block used
+    # to leave open: SpringBoard never asks for the display off. That log has 12
+    # display-off transitions: 11 follow a "SWEET KEYS: key=0 down=1" 4-13 lines
+    # earlier (the side button), and the 12th is SpringBoard's own boot-time
+    # open of IOPMrootDomain. The longest stretch with the panel on and no touch
+    # is 34 s, and there is no lock-screen, idle-timer, PowerAssertion or
+    # PreventUserIdleDisplaySleep line anywhere in the log. `AutoLockTime` is a
+    # string that exists in IdleTimerServices/SpringBoard, but nothing proves
+    # this root's SpringBoard reads it, and the keys written before
+    # (AutoLockType=0, SBIdleTime*, SBDimTime, ScreenAutoLockTime) were guesses;
+    # AutoLockType 0 may well mean "never" itself. So write the one observed
+    # name only, and do not claim it works.
+    # The timer that does work is the kernel's own (0182, boot-arg sweetidle=N):
+    # it taps the power key through the same HID path as the side button after N
+    # s without a touch or a frame, so backboardd blanks the panel and
+    # SpringBoard locks. tools/sweet-gpu-image.sh takes SWEETIDLE=N.
+    merge_pref(root, 'com.apple.springboard', {'AutoLockTime': 30})
     # metal 0025. QuartzCore reads these from its own domain in every process that links
     # it; 0186r wrote CA keys into com.apple.backboardd only, where nothing reads them. The
     # two names asked for are DeepFramebuffer/WideColor; the long spelling of the first is

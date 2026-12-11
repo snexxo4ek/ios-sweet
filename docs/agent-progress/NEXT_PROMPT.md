@@ -1,3 +1,56 @@
+## 2026-12-11: flip on by default, kernel idle timer and wland sleep written — build and boot them
+
+**State.** `0181-sweet-freeze-probe-display-off` and `0182-sweet-idle-display-off-and-wlan-sleep`
+are in `xnu/patches/`, `check-patch.py` ok, `git apply --check` clean on `~/cxnu` @
+`d20e12d` (which already applies them); **not built, not booted**. `tools/sweet-gpu-image.sh`
+now defaults to `sweetfbflip=1` and takes `SWEETFBFLIP=0` / `SWEETIDLE=N`. Why each line is
+there: `docs/agent-progress/2026-12-11-display-freezes-tearing-idle-wlan.md`.
+
+**1. CI.** Push and watch `gh run list --workflow=xnu`. In the log make sure neither 0180
+nor 0181/0182 is skipped and that `SweetFramebuffer.o` and `sweet_power.o` compile (`fIdleSeconds`,
+`fWlanSleepSeconds`, `sweet_wlan_sleep_set`). On the artifact:
+`strings kernel.development.sweet | grep -e 'kern.sweet_wlan_sleep' -e 'sweetidle' -e 'wland may sleep'`
+must find all three.
+
+**2. Image + boot** (RAM only, user confirms; the image overwrites `shim/out/shim-boot.img`):
+```
+SWEETIDLE=30 tools/sweet-gpu-image.sh <kernel-dir> bt-flip-idle "sweetbt=1"
+```
+Boot, then check in the log, in this order:
+- `SWEET FB: display off: 4 fade steps` at start, and **no** `SWEET FLIP: on` unless 0170
+  is in (with `sweetfbflip=1` the artifact must print it — if the flag is unknown, the
+  image is old, as on 2026-12-10);
+- after 30 s of a screen with no touch: `SWEET IDLE: no touch and no frame for 30 s:
+  power key`, then `SWEET FB: display off` **without** a `SWEET KEYS` line before it;
+- 150 s later: `SWEET POWER: display off for 150 s: wland may sleep the radio` and
+  `SWEET POWER: wlan may sleep (kern.sweet_wlan_sleep=1)`;
+- wake by touch/button: `SWEET POWER: wlan must wake (kern.sweet_wlan_sleep=0)` before the
+  first `SWEET FPS` with presents;
+- `SWEET FREEZE` count: the off-interval dumps must be gone; the five 4–5 s stalls of the
+  2026-12-10 boot (touch reports, `GPU request in flight 0 ms`) may remain — report them,
+  do not call them flip regressions.
+
+**3. User's eyes, same boot.** Tearing and smoothness with `sweetfbflip=1`; the lock
+screen after 30 s; Wi-Fi still associated after unlock.
+
+**4. wland half (separate tree, separate CI).** In `userspace/wifi/wland-4mb` (`wifi.yml`):
+`sysctlbyname("kern.sweet_wlan_sleep")` once a second in the main loop, then the existing
+radio-stop/quiesce path, wake on 0; shape of the code in the 2026-12-11 doc, section 5.
+Until it is installed, `kern.sweet_wlan_sleep=1` is only a flag and two log lines.
+
+**5. Keep the BT bring-up pending from 2026-12-10c** (same boot can cover both): the
+TLMM-window fix in 0180 must end the `ml_io_map` panic and print the `SWEET BT: sweetbt=1:
+starting` sequence — first missing line verbatim decides the next step. Still pending:
+`SWEET_GAMUT=srgb` A/B for MobilePhone, `sudo tools/install-wifi-usbnet.sh` (never
+`--skip-rmtfs`), `sudo tools/sweet-root-tweaks.py /mnt/iosroot`.
+
+**Preserve.** No protected partitions/GPT; `userdata` writes only with the user's
+confirmation; no dumps/serials/Apple artifacts or firmware in git (`logs/` gitignored);
+don't commit untracked user files; no `reset --hard` / `clean -fd`; leave
+0013/0014/0015/0176/0179 alone (0181/0182 only add to them).
+
+---
+
 ## 2026-12-10c: rebuild after the TLMM-window fix — the first `sweetbt=1` boot panicked in `ml_io_map`
 
 **State.** Kernel `8c5ee31` + `sweetbt=1` panicked at start:

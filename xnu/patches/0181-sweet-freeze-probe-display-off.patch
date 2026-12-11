@@ -1,0 +1,51 @@
+From: HakiOS
+Subject: [PATCH 0181] sweet_fb: the freeze probe does not count the display-off interval
+
+logs/boot_safari_ok.txt has 42 SWEET FREEZE lines and most of them are not
+freezes. Every "frames again after N s" line is within three lines of
+"SWEET FB: display on" (after 183 s, 637 s, 5475 s, 122 s, 82 s, 16 s, 10 s),
+and the three "no frame for 16/36/56 s" dumps around line 9850-10243 were taken
+while the panel was off: SWEET FPS reads "0 swaps ... 0 presents" there for the
+whole interval, because backboardd stops swapping once it has asked for the
+display off. 0120's counter then charges that interval to the freeze probe and
+prints it again as a freeze on the next wake.
+
+The four stalls that are real (lines 5524, 6394, 7959, 9354) are 4-5 s, arrive
+with touch reports and "GPU request in flight 0 ms" (fence unchanged: no command
+buffer reached the GPU), and have no display transition near them. They must
+stay reportable, so this only skips the off interval: while fPowerOff the quiet
+counter and the touch baseline are reset every second and the GPU-in-flight
+check is not armed. Nothing else in the probe changes.
+
+Log to look for: no SWEET FREEZE line until after "SWEET FB: display on", and a
+freeze during use keeps its "no frame for N s, M touch reports since" line.
+
+Not built, not device-tested.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 20e1303..24dcd93 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1309,7 +1309,21 @@ AppleCLCD::statsReport(void)
+ 				parsed = true;
+ 				PE_parse_boot_argn("sweetfreeze", &probe, sizeof(probe));
+ 			}
+-			if (swaps != 0) {
++			/*
++			 * 0181: a panel that is off presents nothing by design -- backboardd stops swapping
++			 * when it has asked for the display off, so SWEET FPS reads "0 swaps" for the whole
++			 * interval -- and that gap is not a freeze. logs/boot_safari_ok.txt counted it
++			 * anyway: "frames again after 183 s / 637 s / 5475 s", each within three lines of
++			 * "SWEET FB: display on", plus three "no frame for 16/36/56 s" dumps taken while the
++			 * panel was off and nobody was looking. The real stalls (4-5 s, touched, GPU request
++			 * in flight 0 ms) are in the same log with no display transition near them; they
++			 * stay reportable because this only skips the off interval.
++			 */
++			if (fPowerOff) {
++				quiet = 0;
++				touches_then = touches;
++				inflight = 0;           /* the GPU check waits for a display to answer */
++			} else if (swaps != 0) {
+ 				if (dumps != 0 && quiet != 0) {
+ 					IOLog("SWEET FREEZE: frames again after %u s\n", quiet);
+ 				}

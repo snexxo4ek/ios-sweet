@@ -1,0 +1,223 @@
+From: HakiOS
+Subject: [PATCH 0182] sweet_fb/sweet_power: panel off after sweetidle s of no touch or frame, and wland may sleep the radio after 150 s of display off
+
+Part 1 (0182): the kernel's own idle timer.
+
+SpringBoard never blanks the panel on this root. logs/boot_safari_ok.txt has 12
+display-off transitions: every one after the side-button driver's first log
+(line 2897) follows a "SWEET KEYS: key=0 down=1" 4-13 lines earlier (offs at
+2902, 3037, 5208, 9775, 11442, 32672, 32955, 33137, 33652, 35286, 37692), and
+the only other one (line 1619) comes before that driver logged anything. The
+longest stretch with the panel on and no touch is 34 s (line 7431) and the panel
+stays on; there is no lock-screen, idle-timer, PowerAssertion or
+PreventUserIdleDisplaySleep line anywhere in the log.
+tools/sweet-root-tweaks.py writes AutoLockTime=30 plus five more guessed keys
+into com.apple.springboard, and NOTES.md already marks them UNVERIFIED: nothing
+proves SpringBoard reads them, and the kernel implements no timer either (it
+only ever sees RequestPowerChange, from backboardd).
+
+So this adds the timer in the kernel, next to the 1 Hz statistics thread that
+already runs when nothing swaps: after sweetidle seconds in which neither a
+frame was presented nor a touch report arrived, tap the power key through 0058's
+sweet_hid_key(0, down/up) -- the side button's own path -- and backboardd blanks
+the panel, SpringBoard locks, and the fade (0179), the clock drop (0176) and the
+wland timer (part 2) all follow. A kernel-only black panel would not: CoreAnimation
+would keep swapping at 60 Hz behind it. sweetidle=0, the default, leaves the
+timer off; nothing changes on a boot without it. A finger held still sends no
+reports and counts as idle (a known limit, stated rather than hidden).
+
+Part 2 (same patch): 150 s of display off, then wland may sleep the WCN3990.
+
+wland owns the radio (it is the only process on /dev/wlan); the kernel cannot
+run its WMI/PDEV suspend. It can say when: 150 s after the display goes off
+(sweetwlansleep=N, default 150; 0 leaves the radio alone) the tick sets
+… through sweet_wlan_sleep_set() in sweet_power.c, and
+display on clears it in the same RequestPowerChange call that restores the
+clocks, i.e. before the first frame. A wland that reads sysctlbyname
+("kern.sweet_wlan_sleep") once a second can then call its sleep/wake path;
+without such a reader this is a flag and two log lines and nothing else.
+
+Deliberately not done: DDR bandwidth on display off. 0174's sweetddr=1 vote
+(this log's boot-args have it) pins MC0/SH0 at 0x3fff; dropping it to 1:1 while
+the panel is off could save some DRAM power but would also throttle any DMA the
+radio or a background download is still doing, and sweet_rpmh_bcm_vote() rejects
+0:0, so the floor is a guess that this boot cannot test. Same for PSCI CPU_OFF
+(cluster collapse) and GX collapse: 0176's 300 MHz / 267 MHz ceiling plus WFI is
+what the log supports today.
+
+Log to look for: "SWEET IDLE: display off after N s without a touch or a frame
+(sweetidle)" and "SWEET POWER: wland may sleep after 150 s of display off
+(sweetwlansleep)" at start; then, with sweetidle=30, "SWEET IDLE: no touch and no
+frame for 30 s: power key" followed by "SWEET FB: display off" and "SWEET POWER:
+display off" with no "SWEET KEYS" line before them; then "SWEET POWER: display
+off for 150 s: wland may sleep the radio" and "SWEET POWER: wlan may sleep
+(kern.sweet_wlan_sleep=1)", cleared by "SWEET POWER: wlan must wake ..." on the
+next display on.
+
+Not built, not device-tested.
+---
+diff --git a/bsd/dev/sweet_power.c b/bsd/dev/sweet_power.c
+index 6d4ce6b..2430dbc 100644
+--- a/bsd/dev/sweet_power.c
++++ b/bsd/dev/sweet_power.c
+@@ -29,6 +29,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
+ #include <kern/clock.h>
+ #include <pexpert/pexpert.h>
+ #include <machine/machine_routines.h>
+@@ -172,4 +173,31 @@ sweet_power_display(bool on)
+ 	    gpu_want != 0 ? gpu_want : (sweet_gpu_saved >= GPU_DCVS_LOW ? sweet_gpu_saved : GPU_DCVS_ON),
+ 	    gpu_want != 0 ? "" : " (not applied: gmu not ready)");
+ }
++
++/*
++ * 0182: the display has been off long enough for the WCN3990 to be put to sleep.
++ *
++ * wland (userland) is the only thing that talks to the radio through /dev/wlan; the kernel
++ * cannot suspend it without the WMI/PDEV sequence the daemon owns. What the kernel can do is
++ * decide when: the display has been off for sweetwlansleep seconds (150 by default, counted by
++ * the 1 Hz statistics thread in SweetFramebuffer.cpp), or the display is back. That decision is
++ * published as kern.sweet_wlan_sleep (0/1), which a wland that polls it once a second (or
++ * reads it with sysctlbyname()) can use to call its own sleep path; display on clears it in the
++ * same RequestPowerChange call that restores the clocks, before the first frame is drawn.
++ * Without such a reader this is a flag and a log line: nothing else in the system changes.
++ */
++static int sweet_wlan_sleep;
++SYSCTL_INT(_kern, OID_AUTO, sweet_wlan_sleep, CTLFLAG_RW, &sweet_wlan_sleep, 0,
++    "SWEET: 1 = wland may put the WCN3990 to sleep (display off, 0182)");
++
++void
++sweet_wlan_sleep_set(bool sleepy)
++{
++	const int want = sleepy ? 1 : 0;
++
++	if (__atomic_exchange_n(&sweet_wlan_sleep, want, __ATOMIC_RELEASE) != want) {
++		printf("SWEET POWER: wlan %s (kern.sweet_wlan_sleep=%d)\n",
++		    sleepy ? "may sleep" : "must wake", want);
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 24dcd93..2ac203c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -46,6 +46,8 @@ extern "C" void redwood_gpu_report(const char *why);
+ extern "C" void sweet_therm_start(void);                                  /* 0143, bsd/dev/sweet_thermal.c */
+ extern "C" void sweet_therm_log(void);                                    /* 0143 */
+ extern "C" void sweet_power_display(bool on);                             /* 0176, bsd/dev/sweet_power.c */
++extern "C" void sweet_wlan_sleep_set(bool sleepy);                         /* 0182, bsd/dev/sweet_power.c */
++extern "C" void sweet_hid_key(int key, int down);                         /* 0058, hid/SweetHID.cpp (kernel-thread keys) */
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -253,6 +255,8 @@ public:
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	uint32_t      fFadeSteps;     /* 0179: halvings before black (sweetfb_fade; 0: black at once) */
+ 	uint64_t      fFadeBegan;     /* 0179: mach time of the off request (the fade line) */
++	uint32_t      fIdleSeconds;   /* 0182: seconds without a touch or a frame, then the power key (sweetidle; 0 off) */
++	uint32_t      fWlanSleepSeconds; /* 0182: seconds of display off before wland may sleep the radio (sweetwlansleep) */
+ 	/* 0097: one line a second from a thread of ours, even if swaps stop (a freeze shows in it) */
+ 	IOLock       *fStatLock;
+ 	uint64_t      fStatWindow;            /* mach time this window began */
+@@ -760,6 +764,22 @@ AppleCLCD::start(IOService *provider)
+ 		fFadeSteps = 8;
+ 	}
+ 	IOLog("SWEET FB: display off: %u fade steps, then black (sweetfb_fade)\n", fFadeSteps);
++	/*
++	 * 0182: boot-arg sweetidle=N: after N s in which neither a frame was presented nor a touch
++	 * report arrived, tap the power key (sweet_hid_key(0,..), the side button's own path) so
++	 * backboardd and SpringBoard lock and blank the display as on a press. 0 (default) is off.
++	 * 0182: boot-arg sweetwlansleep=N: N s of display off, then kern.sweet_wlan_sleep=1 for
++	 * wland; display on clears it at once. 150 s (the default) is the "2.5 minutes" that was
++	 * asked for; 0 leaves the radio alone.
++	 */
++	fIdleSeconds = 0;
++	PE_parse_boot_argn("sweetidle", &fIdleSeconds, sizeof(fIdleSeconds));
++	if (fIdleSeconds != 0) {
++		IOLog("SWEET IDLE: display off after %u s without a touch or a frame (sweetidle)\n", fIdleSeconds);
++	}
++	fWlanSleepSeconds = 150;
++	PE_parse_boot_argn("sweetwlansleep", &fWlanSleepSeconds, sizeof(fWlanSleepSeconds));
++	IOLog("SWEET POWER: wland may sleep after %u s of display off (sweetwlansleep)\n", fWlanSleepSeconds);
+ 
+ 	/* 0097: a thread that says what the display and the GPU did, once a second. */
+ 	fStatWindow = mach_absolute_time();
+@@ -1351,6 +1371,67 @@ AppleCLCD::statsReport(void)
+ 				}
+ 			}
+ 		}
++		/*
++		 * 0182: the kernel's own idle timer, because SpringBoard's does not fire on this root.
++		 * logs/boot_safari_ok.txt has 12 display-off transitions; every one after the
++		 * side-button driver's first log (line 2897) follows a "SWEET KEYS: key=0 down=1"
++		 * 4-13 lines earlier (lines 2902, 3037, 5208, 9775, 11442, 32672, 32955, 33137,
++		 * 33652, 35286, 37692), and the only other one (1619) is SpringBoard's own boot-time
++		 * open of IOPMrootDomain, before that driver logged anything. The longest stretch
++		 * with the panel on and no touch is 34 s (line 7431)
++		 * and the panel stays on; there is no lock-screen or idle-timer line at all.
++		 * tools/sweet-root-tweaks.py writes AutoLockTime=30 into
++		 * com.apple.springboard, which is a guessed key set: nothing proves SpringBoard reads
++		 * it, and no kernel code implements the timer either (the kernel only ever sees
++		 * RequestPowerChange, from backboardd). So this taps the power key through the same
++		 * HID path the side button uses: backboardd blanks the panel, SpringBoard locks, and
++		 * the fade (0179), the clock drop (0176) and the wland timer (0182) all follow, which
++		 * a kernel-only black panel would not (CoreAnimation would keep swapping at 60 Hz).
++		 * A finger held still sends no reports and counts as idle (a known limit).
++		 * sweetidle=0 (the default) leaves the timer off.
++		 */
++		if (fIdleSeconds != 0) {
++			static uint64_t idle_last;
++			static uint32_t idle_touches;
++			uint32_t idle_t = sweet_hid_touches;
++			if (fPowerOff || idle_last == 0) {
++				idle_last = now;                /* the count starts at the display-on edge */
++				idle_touches = idle_t;
++			} else if (swaps != 0 || idle_t != idle_touches) {
++				idle_last = now;
++				idle_touches = idle_t;
++			} else {
++				uint64_t idle_ns = 0;
++				absolutetime_to_nanoseconds(now - idle_last, &idle_ns);
++				if (idle_ns >= (uint64_t)fIdleSeconds * NSEC_PER_SEC) {
++					IOLog("SWEET IDLE: no touch and no frame for %llu s: power key (sweetidle=%u)\n",
++					    idle_ns / NSEC_PER_SEC, fIdleSeconds);
++					sweet_hid_key(0, 1);
++					IODelay(20000);         /* a tap: a hold asks to power the phone off */
++					sweet_hid_key(0, 0);
++					idle_last = now;
++					idle_touches = idle_t;
++				}
++			}
++		}
++		/*
++		 * 0182: once the panel has been off for sweetwlansleep seconds (150 by default), tell
++		 * wland that the WCN3990 may go to sleep. The daemon owns the radio (it is the only
++		 * thing that talks to /dev/wlan), so the kernel only publishes the decision:
++		 * kern.sweet_wlan_sleep reads 1 until display on, which clears it at once in the
++		 * RequestPowerChange case below. Without a wland that reads it this is a flag and a
++		 * log line only -- see the patch message.
++		 */
++		if (fWlanSleepSeconds != 0) {
++			static uint32_t wlan_off_s;
++			if (!fPowerOff) {
++				wlan_off_s = 0;
++			} else if (++wlan_off_s == fWlanSleepSeconds) {
++				IOLog("SWEET POWER: display off for %u s: wland may sleep the radio (sweetwlansleep)\n",
++				    wlan_off_s);
++				sweet_wlan_sleep_set(true);
++			}
++		}
+ 		if (pending > 1000) {
+ 			IOLockLock(fStatLock);
+ 			stalls = ++fStatStalls;
+@@ -2752,6 +2833,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			 * step then took ~600 ms).
+ 			 */
+ 			if (!off) {
++				sweet_wlan_sleep_set(false);    /* 0182: the radio is needed again now */
+ 				sweet_power_display(true);
+ 			}
+ 		}
