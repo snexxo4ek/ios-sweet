@@ -1,0 +1,112 @@
+diff --git a/phone/wifi/link.c b/phone/wifi/link.c
+index cb8a368..4fafb17 100644
+--- a/phone/wifi/link.c
++++ b/phone/wifi/link.c
+@@ -226,6 +226,7 @@ static int rx_one(void)
+ 
+ /* Sweet (iOS 26): ring the modem's doorbell again for 3 s after each send, at most every 5 ms (glink.c) */
+ int wland_quiesce;	/* 0014: set in deep sleep: stop ringing the APCS doorbell */
++extern int wland_sleepy;	/* 0016: display off 150 s: poll once per 20 ms instead of every 1 ms */
+ static void link_kick(void)
+ {
+ 	extern uint64_t glink_last_tx;
+@@ -259,7 +260,7 @@ int link_poll(unsigned ms)
+ 			link_idle();
+ 		link_kick();
+ 		if (ms)
+-			delay_ms(1);
++			delay_ms(wland_sleepy ? 20 : 1);	/* 0016: 20x fewer AP wakeups while the display is off */
+ 	} while (now_ms() < end);
+ 	return n;
+ }
+diff --git a/phone/wifi/radio.c b/phone/wifi/radio.c
+index 5a5dd6b..7530fdc 100644
+--- a/phone/wifi/radio.c
++++ b/phone/wifi/radio.c
+@@ -780,6 +780,7 @@ static int display_lit(uint64_t now)
+ 	}
+ 	return lit;
+ }
++extern int wland_sleepy;	/* 0016: wland.c, kern.sweet_wlan_sleep */
+ static int scan_started, scanning;
+ static uint64_t next_scan_ms;
+ static int scan_asked;
+@@ -2250,7 +2251,7 @@ void radio_poll(void)
+ 	 * (bridge.c 0019) is never older than ~25 s. Nothing while the display is off (battery).
+ 	 */
+ 	if (scan_started && !scanning && !next_scan_ms && s_state == S_IDLE && !s_join_asked && last_scan_end_ms &&
+-	    now - last_scan_end_ms > 20000 && display_lit(now))
++	    now - last_scan_end_ms > 20000 && display_lit(now) && !wland_sleepy)	/* 0016 */
+ 		next_scan_ms = now;
+ 	if (scan_started && !scanning && next_scan_ms && now >= next_scan_ms) {
+ 		next_scan_ms = 0;
+@@ -2259,7 +2260,8 @@ void radio_poll(void)
+ 	}
+ 	/* asked for (wifid, bridge.c): also while joined, as a background scan (the firmware rests on the home
+ 	 * channel between the others: min/max rest in scan_send_start), never in the middle of a join */
+-	if (scan_asked && scan_started && !scanning && !s_join_asked && (s_state == S_IDLE || s_state == S_UP)) {
++	if (scan_asked && scan_started && !scanning && !s_join_asked && !wland_sleepy &&
++	    (s_state == S_IDLE || s_state == S_UP)) {	/* 0016: not while the display has been off */
+ 		scan_asked = 0;
+ 		scanning = !scan_send_start();
+ 		if (s_state == S_UP)
+@@ -2277,6 +2279,8 @@ void radio_disconnect(void)	/* test hook: drop the link as a deauth would */
+ void radio_rescan(unsigned ms)
+ {
+ 	uint64_t t = link_ms() + ms;
++	if (wland_sleepy)	/* 0016: an off display scans nothing; sleep_hint() rescans on wake */
++		return;
+ 	if (!next_scan_ms || t < next_scan_ms)
+ 		next_scan_ms = t;
+ }
+diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
+index 78efb53..5007ec5 100644
+--- a/phone/wifi/wland.c
++++ b/phone/wifi/wland.c
+@@ -862,8 +862,46 @@ static void on_usr1(int sig)
+ 	drop_asked = 1;
+ }
+ 
++/* 0016: the kernel sets kern.sweet_wlan_sleep=1 once the display has been off for 150 s
++ * (xnu 0182) and clears it at the next display on. While it is set, quiet the daemon: poll
++ * the glink/IPCRTR rings every 20 ms instead of every 1 ms (link.c) and do no scans
++ * (radio.c). Wi-Fi stays associated, RX latency becomes 20 ms, which cannot be seen with
++ * the screen off. The firmware sleep itself is a WMI job and this donor has no
++ * PDEV_SUSPEND path, so this is host-side quieting, not a radio suspend. */
++int wland_sleepy;
++static void sleep_hint(void)
++{
++	static uint64_t at;
++	static int last = -1;
++	uint64_t now = link_ms();
++	int v = 0;
++	size_t len = sizeof(v);
++	if (at && now - at < 1000)
++		return;
++	at = now;
++	if (sysctlbyname("kern.sweet_wlan_sleep", &v, &len, NULL, 0) != 0) {
++		if (last != 0) {
++			last = 0;
++			printf("[%6llu] 0016: no kern.sweet_wlan_sleep (xnu 0182 not in this kernel): never quiet\n",
++			       (unsigned long long)now);
++		}
++		wland_sleepy = 0;
++		return;
++	}
++	if (v == last)
++		return;
++	last = v;
++	wland_sleepy = v != 0;
++	printf("[%6llu] 0016: %s (kern.sweet_wlan_sleep=%d): poll every %d ms, scans %s\n",
++	       (unsigned long long)now, wland_sleepy ? "display off, quiet down" : "display on, back to work",
++	       v, wland_sleepy ? 20 : 1, wland_sleepy ? "paused" : "on");
++	if (!wland_sleepy)
++		radio_rescan(1000);	/* the list may be 150+ s old */
++}
++
+ static void net_idle(void)
+ {
++	sleep_hint();
+ 	if (drop_asked) {
+ 		drop_asked = 0;
+ 		radio_disconnect();

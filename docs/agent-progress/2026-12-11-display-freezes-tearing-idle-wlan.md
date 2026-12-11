@@ -133,30 +133,22 @@ OID_AUTO, …)`). Display on clears it in the same `kSweetFBRequestPowerChange` 
 restores the clocks, before the first frame. Without a reader this is a flag and two log
 lines; nothing else changes.
 
-The userspace half belongs to the Wi-Fi tree (`userspace/wifi/wland-4mb`, workflow
-`wifi.yml`), not this repository. Shape of the change there:
+The userspace half is `userspace/wifi/wland-4mb/0016-sweet-wlan-quiet-after-display-off.patch`
+(the daemon is built by `wifi.yml` from the pinned donor `Yofuness/ios-sunfish@f09fdb5`
+plus our patch stack). 0016 reads `kern.sweet_wlan_sleep` once a second and, while it is
+1, polls the glink/IPCRTR rings every 20 ms instead of every 1 ms (`link.c`:
+`delay_ms(wland_sleepy ? 20 : 1)`) and does no scans (`radio.c`: the 20 s periodic scan,
+`scan_asked`, and `radio_rescan` all wait). Wi-Fi stays associated, RX latency becomes
+20 ms (invisible with the screen off), and on display on the daemon rescans after 1 s.
+It logs `0016: display off, quiet down (kern.sweet_wlan_sleep=1): poll every 20 ms, scans
+paused` and the matching wake line; on a kernel without 0182 it says
+`0016: no kern.sweet_wlan_sleep ... never quiet` once.
 
-```c
-#include <sys/sysctl.h>
-
-/* 1 while the display has been off long enough (kern.sweet_wlan_sleep, 0182). */
-static int
-wlan_may_sleep(void)
-{
-    int v = 0;
-    size_t len = sizeof(v);
-
-    if (sysctlbyname("kern.sweet_wlan_sleep", &v, &len, NULL, 0) != 0) {
-        return 0;                       /* no such sysctl: behave as before */
-    }
-    return v != 0;
-}
-```
-
-and in the daemon's main loop (the same place the quiesce path already stops the radio),
-poll once a second: on `wlan_may_sleep()` run its suspend path and stay in the sleep loop;
-while sleeping, re-poll and on `!wlan_may_sleep()` reclaim/wake. Two log lines, one
-transition, no protocol change.
+What 0016 deliberately does not do: put the WCN3990 firmware itself to sleep. That is a
+WMI command (`PDEV_SUSPEND`/deep-sleep), and this donor has no PDEV_SUSPEND path at all
+(grep finds only the `wow filters` field in `WCNSS_WMI_INIT`), so sending one would mean
+guessing the ABI. The kernel flag is the hook for it once the command is implemented and
+tested; today the saving is host-side (1 kHz poll loop -> 50 Hz, no scans).
 
 ## 6. Files
 
@@ -164,6 +156,10 @@ transition, no protocol change.
   freeze probe.
 - `xnu/patches/0182-sweet-idle-display-off-and-wlan-sleep.patch` — `fIdleSeconds`,
   `fWlanSleepSeconds`, the idle tap, `sweet_wlan_sleep`/`sweet_wlan_sleep_set`.
+- `userspace/wifi/wland-4mb/0016-sweet-wlan-quiet-after-display-off.patch` — the daemon
+  half (46 added lines over the pinned stack; verified with `git apply` in a fresh donor
+  checkout after the 12 pinned + 0013-0015 patches).
+- `.github/workflows/wifi.yml` — copies 0016 into the patch stack and explains it.
 - `tools/sweet-gpu-image.sh` — `sweetfbflip=1` by default, `SWEETFBFLIP=0`,
   `SWEETIDLE=N`.
 - `tools/sweet-root-tweaks.py` — one unverified idle key instead of seven.

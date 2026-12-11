@@ -33,10 +33,19 @@ Boot, then check in the log, in this order:
 **3. User's eyes, same boot.** Tearing and smoothness with `sweetfbflip=1`; the lock
 screen after 30 s; Wi-Fi still associated after unlock.
 
-**4. wland half (separate tree, separate CI).** In `userspace/wifi/wland-4mb` (`wifi.yml`):
-`sysctlbyname("kern.sweet_wlan_sleep")` once a second in the main loop, then the existing
-radio-stop/quiesce path, wake on 0; shape of the code in the 2026-12-11 doc, section 5.
-Until it is installed, `kern.sweet_wlan_sleep=1` is only a flag and two log lines.
+**4. wland half: written, not built (separate CI).**
+`userspace/wifi/wland-4mb/0016-sweet-wlan-quiet-after-display-off.patch` (46 added lines)
+reads `kern.sweet_wlan_sleep` once a second; while 1 it polls the glink rings every 20 ms
+instead of 1 ms and does no scans, and on wake it rescans. It applies cleanly on a fresh
+donor checkout after the 12 pinned + 0013-0015 patches (verified here with `git apply`).
+Build it with `gh workflow run wifi.yml` (macos-15-intel runner; 30 min timeout), then
+install `userspace/out/wland-4mb` with `sudo tools/install-wifi-usbnet.sh` (never
+`--skip-rmtfs`) and reboot. In `/var/local/wland.log` look for
+`0016: no kern.sweet_wlan_sleep ... never quiet` with an old kernel, and
+`0016: display off, quiet down (kern.sweet_wlan_sleep=1): poll every 20 ms, scans paused`
+then `0016: display on, back to work ...` with 0182. This quiets the daemon (1 kHz poll
+loop -> 50 Hz, no scans); it does **not** suspend the WCN3990 firmware, which needs a WMI
+PDEV_SUSPEND path this donor does not have.
 
 **5. Keep the BT bring-up pending from 2026-12-10c** (same boot can cover both): the
 TLMM-window fix in 0180 must end the `ml_io_map` panic and print the `SWEET BT: sweetbt=1:

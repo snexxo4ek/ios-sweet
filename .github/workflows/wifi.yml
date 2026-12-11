@@ -65,9 +65,9 @@ jobs:
 
       - name: Apply the patch stack
         run: |
-          # 0013 + 0014 are ours, applied on top of the pinned 12; copied into
-          # the patches dir so the glob applies them after 0012 and they land
-          # in wifi-build.json.
+          # 0013/0014/0015 (and 0016, the display-off quiet) are ours, applied on
+          # top of the pinned 12; copied into the patches dir so the glob applies
+          # them after 0012 and they land in wifi-build.json.
           # 0013 skips servreg RESTART_PD while wlan_pd is `uninit`.
           # 0014 (wlan_pd start on sweet_k6a + battery watchdog):
           #   - pd-mapper answers `kernel/elf_loader` -> `msm/modem/wlan_pd`
@@ -90,6 +90,12 @@ jobs:
           cp userspace/wifi/wland-4mb/0013-sweet-servreg-no-pdrestart-uninit.patch "$WIFI_PATCHES/"
           cp userspace/wifi/wland-4mb/0014-sweet-wlan-pd-start-and-radio-watchdog.patch "$WIFI_PATCHES/"
           cp userspace/wifi/wland-4mb/0015-sweet-wlan-fw-progress-watchdog.patch "$WIFI_PATCHES/"
+          # 0016 (quiet after display off): reads kern.sweet_wlan_sleep (xnu 0182, set
+          # after 150 s of display off, cleared on display on) once a second and,
+          # while it is 1, polls the glink rings every 20 ms instead of every 1 ms
+          # and does no scans. Wi-Fi stays associated; this is host-side quieting,
+          # not a WMI suspend (the donor has no PDEV_SUSPEND path).
+          cp userspace/wifi/wland-4mb/0016-sweet-wlan-quiet-after-display-off.patch "$WIFI_PATCHES/"
           for p in "$WIFI_PATCHES"/*.patch; do
             git -C donor apply --verbose "$p"
           done
