@@ -1,0 +1,273 @@
+From: HakiOS
+Subject: [PATCH 0183] sweet_touch/SweetHID: touches map through the framebuffer's crop rect, edge bands in panel pixels, first move at once; 720x1600 fill canvas
+
+Why the edges misbehaved (2026-12-11, logs/boot_log.txt, canvas 750x1624):
+
+1. The touch mapping and the edge test hardcoded the 750 path (15 + x*720/1080),
+   and the 828x1792 path was only in the framebuffer, so any other canvas put
+   the glass edges outside the visible UI.
+2. The edge band was 48 *logical* px, i.e. only 54 panel px at the top. In that
+   boot every pull that started on the status bar (downs at y=97, 100, 127, 135,
+   four of them) carried no kIOHIDDigitizerEventFromEdgeTip, so SpringBoard's
+   page scrolled instead of the shade opening; the pulls at y<=54 all had the
+   bit. The bottom home gesture (42 downs at y>=2345) and the left edge worked.
+3. The 60 Hz move gate (0093/0178) delayed the first move after a down by up to
+   16 ms, so the first delta a gesture recogniser saw was up to 4x a report's,
+   which is what made the shade pull and the side swipes jump.
+4. 0175 snapped the last panel pixel to the screen edge: with the 750x1624 crop
+   x=1079 became 749/750 while x=1078 was 734/750, a 15 px jump in the last
+   pixel, so a back swipe that started at the very edge jumped out and back.
+
+Changes:
+- SweetHID keeps the framebuffer's crop rect (fSrcX/fSrcY/fSrcW/fSrcH, the
+  same 750/828/720/native rules as AppleCLCD::start) and maps panel pixels
+  through it; the native path still uses fOffX/fOffY.
+- The edge bands are panel pixels: sweetedge_top (132 = 44 pt status bar),
+  sweetedge_bottom (60 = 20 pt), sweetedge_side (58 = 20 pt); boot-args override.
+- sweet_touch.c sends the first move after a down immediately, then the same
+  60 Hz gate as before; per finger.
+- No edge snap any more (0175's last-pixel jump); the edge bit carries the
+  gesture, the mapping stays linear through the crop rect.
+- SweetFramebuffer.cpp and SweetHID accept a 720x1600 @2x canvas (scale 4 or
+  ADT canvas 720x1600, tools/mkadt.py --fill): exactly the panel's 0.45 aspect,
+  the whole frame at 1.5x, no crop, no bars, no resample, glass edges = UI edges.
+
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 212029a..47ef5a2 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -380,6 +380,7 @@ touch_checksum(const uint8_t *buf, unsigned len)
+  */
+ static uint64_t touch_move_gap, touch_move_last;
+ static int touch_sent_x[TOUCH_MAX], touch_sent_y[TOUCH_MAX];
++static bool touch_moved[TOUCH_MAX];     /* 0183: a move has gone out since this touch went down */
+ 
+ /* Rate-limited diagnostics for the k6a report path: which EIO check fired. */
+ static void
+@@ -416,16 +417,27 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ 		uint32_t bit = 1u << id;
+ 		if (mask & bit) {
+ 			bool down = !(st.active & bit);
+-			if (down || ((x[id] != touch_sent_x[id] || y[id] != touch_sent_y[id]) && move_ok)) {
++			bool changed = x[id] != touch_sent_x[id] || y[id] != touch_sent_y[id];
++			if (down) {
++				touch_moved[id] = false;
++			}
++			/*
++			 * 0183: the first move after a down goes out at once. The 60 Hz gate delayed it
++			 * by up to 16 ms, so the gesture recogniser saw one large delta first (the shade
++			 * pull and the side swipes jumped); after that the gate is unchanged.
++			 */
++			if (down || (changed && (!touch_moved[id] || move_ok))) {
+ 				sweet_hid_touch((int)id, 1, x[id], y[id]);
+ 				touch_sent_x[id] = x[id];
+ 				touch_sent_y[id] = y[id];
++				touch_moved[id] = true;
+ 				sent_move = true;
+ 			}
+ 			st.x[id] = x[id];
+ 			st.y[id] = y[id];
+ 		} else if (st.active & bit) {
+ 			sweet_hid_touch((int)id, 0, st.x[id], st.y[id]);
++			touch_moved[id] = false;
+ 		}
+ 	}
+ 	if (sent_move) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 2c7d966..e2ae30a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -707,9 +707,24 @@ AppleCLCD::start(IOService *provider)
+ 	 * scaled ~1.340 x 1.339 to the panel by the general scaled copy (nearest, or bilinear with
+ 	 * sweetfb_filter=1); 0169's exact-1.5x path never matches (1080/806 < 1.5).
+ 	 */
++	/*
++	 * 0183: 720x1600 @2x (360x800 pt) is exactly the panel's 0.45 aspect: the whole frame is
++	 * presented at 1.5x, no crop, no bars, no resample, and the glass edges are the UI edges.
++	 * sweetfb_scale=4 or ADT canvas 720x1600 (tools/mkadt.py --fill).
++	 */
++	const bool wantFill = scaleArg == 4 ||
++	    (scaleArg == 0 && canvasW == 720 && canvasH == 1600);
+ 	const bool want828 = scaleArg == 3 ||
+ 	    (scaleArg == 0 && canvasW == 828 && canvasH == 1792);
+-	if (want828 && !native && fWidth <= 1080 && fHeight <= 2400) {
++	if (wantFill && !native && fWidth <= 1080 && fHeight <= 2400) {
++		fLogicalW = 720;
++		fLogicalH = 1600;
++		fOffX = fOffY = 0;
++		fScale = true;
++		fSrcX = fSrcY = 0;
++		fSrcW = 720;
++		fSrcH = 1600;
++	} else if (want828 && !native && fWidth <= 1080 && fHeight <= 2400) {
+ 		fLogicalW = 828;
+ 		fLogicalH = 1792;
+ 		fOffX = fOffY = 0;
+@@ -731,8 +746,8 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	/* 0172: the crop in the log follows fSrcW x fSrcH (720x1600 for 750, 806x1792 for 828) */
+ 	if (fScale) {
+-		IOLog("SWEET FB: device tree canvas %ux%u: %ux%u frames, cropped %ux%u and scaled to the panel\n",
+-		    canvasW, canvasH, fLogicalW, fLogicalH, fSrcW, fSrcH);
++		IOLog("SWEET FB: device tree canvas %ux%u: %ux%u frames, source %u,%u %ux%u scaled to the panel\n",
++		    canvasW, canvasH, fLogicalW, fLogicalH, fSrcX, fSrcY, fSrcW, fSrcH);
+ 	} else {
+ 		IOLog("SWEET FB: device tree canvas %ux%u: %ux%u frames\n", canvasW, canvasH, fLogicalW, fLogicalH);
+ 	}
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 6ed879b..5a68fe9 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -352,13 +352,12 @@ OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDEventService);
+  */
+ #define SWEET_TOUCH_FINGERS 10
+ /*
+- * Contacts that start this close to a presented-frame edge (pixels, ~3 mm)
+- * carry kIOHIDDigitizerEventFromEdgeTip for their whole life, as Apple's
+- * touch firmware reports them. UIKit derives UITouch's edge type from that
+- * bit (_UIEventHIDTouchEdgeTypeForHIDEvent); without it there is no home or
+- * app-switcher gesture.
++ * Contacts that start inside an edge band carry kIOHIDDigitizerEventFromEdgeTip for their whole
++ * life, as Apple's touch firmware reports them. UIKit derives UITouch's edge type from that bit
++ * (_UIEventHIDTouchEdgeTypeForHIDEvent); without it there is no home, app-switcher, shade or
++ * Control Centre gesture. 0183: the bands are in panel pixels (fEdgeTop/fEdgeBottom/fEdgeSide),
++ * not in the cropped logical frame.
+  */
+-#define SWEET_TOUCH_EDGE_PX 48
+ class SweetHIDTouch : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDTouch);
+ public:
+@@ -373,6 +372,8 @@ private:
+ 	int fLogicalW, fLogicalH, fOffX, fOffY;
+ 	bool fScale;                    /* 0129: 750x1624 frame scaled to the panel */
+ 	bool fScale828;                 /* 0172: 828x1792 frame, crop 11,0 806x1792, scaled to the panel */
++	int fSrcX, fSrcY, fSrcW, fSrcH; /* 0183: the framebuffer's crop rect (SweetFramebuffer.cpp) */
++	int fEdgeTop, fEdgeBottom, fEdgeSide;   /* 0183: edge bands, panel pixels */
+ 	bool fDown[SWEET_TOUCH_FINGERS];
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+@@ -477,19 +478,61 @@ SweetHIDTouch::start(IOService *provider)
+ 	 */
+ 	int scaleArg = 0;
+ 	PE_parse_boot_argn("sweetfb_scale", &scaleArg, sizeof(scaleArg));
+-	fScale828 = !native && (scaleArg == 3 || (scaleArg == 0 && canvas[0] == 828 && canvas[1] == 1792));
+-	fScale = !native && !fScale828 && (scaleArg == 2 || (scaleArg == 0 && canvas[0] == 750 && canvas[1] == 1624));
+-	fLogicalW = fScale828 ? 828 : fScale ? 750 : (native ? 1080 : 1125);
+-	fLogicalH = fScale828 ? 1792 : fScale ? 1624 : (native ? 2400 : 2436);
+-	fOffX = (fScale || fScale828) ? 0 : (fLogicalW - 1080) / 2;
+-	fOffY = (fScale || fScale828) ? 0 : (fLogicalH - 2400) / 2;
++	/*
++	 * 0183: the crop rect the framebuffer presents must be the one the touches are mapped through,
++	 * or the glass edges land outside the visible UI and iOS's edge gestures never start there.
++	 * Same rules as AppleCLCD::start (SweetFramebuffer.cpp): 750x1624 (crop 15,12 720x1600),
++	 * 828x1792 (crop 11,0 806x1792), 720x1600 (no crop, exactly 1.5x, sweetfb_scale=4), else the
++	 * iPhone X's 1125x2436 (or 1080x2400 with sweetfb_native).
++	 */
++	const bool want750 = !native && (scaleArg == 2 || (scaleArg == 0 && canvas[0] == 750 && canvas[1] == 1624));
++	const bool want828 = !native && !want750 &&
++	    (scaleArg == 3 || (scaleArg == 0 && canvas[0] == 828 && canvas[1] == 1792));
++	const bool want720 = !native && !want750 && !want828 &&
++	    (scaleArg == 4 || (scaleArg == 0 && canvas[0] == 720 && canvas[1] == 1600));
++	fScale828 = want828;
++	fScale = want750 || want828 || want720;
++	fLogicalW = want720 ? 720 : want828 ? 828 : want750 ? 750 : (native ? 1080 : 1125);
++	fLogicalH = want720 ? 1600 : want828 ? 1792 : want750 ? 1624 : (native ? 2400 : 2436);
++	fOffX = fScale ? 0 : (fLogicalW - 1080) / 2;
++	fOffY = fScale ? 0 : (fLogicalH - 2400) / 2;
++	fSrcX = fSrcY = 0;
++	fSrcW = 1080;
++	fSrcH = 2400;
++	if (want750) {
++		fSrcX = 15;
++		fSrcY = 12;
++		fSrcW = 720;
++		fSrcH = 1600;
++	} else if (want828) {
++		fSrcX = 11;
++		fSrcW = 806;
++		fSrcH = 1792;
++	} else if (want720) {
++		fSrcW = 720;
++		fSrcH = 1600;
++	}
++	/*
++	 * 0183: edge bands in panel pixels, measured on the glass, so they do not move with the
++	 * canvas: 44 pt of status bar at the top (the notification/Control Centre pull), 20 pt at
++	 * the bottom (home) and 20 pt at the sides (back swipe). The old 48 logical px band was only
++	 * 54 panel px at the top, so a pull that started on the status bar (y=97..135 in the
++	 * 2026-12-11 log) carried no edge bit and the page scrolled instead. Boot-args override.
++	 */
++	fEdgeTop = 132;
++	fEdgeBottom = 60;
++	fEdgeSide = 58;
++	PE_parse_boot_argn("sweetedge_top", &fEdgeTop, sizeof(fEdgeTop));
++	PE_parse_boot_argn("sweetedge_bottom", &fEdgeBottom, sizeof(fEdgeBottom));
++	PE_parse_boot_argn("sweetedge_side", &fEdgeSide, sizeof(fEdgeSide));
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+ 	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
+ 	gSweetTouch = this;
+ 	registerService();
+-	IOLog("SWEET HID: touch registered (%ux%u frames)\n", fLogicalW, fLogicalH);
++	IOLog("SWEET HID: touch registered (%ux%u frames, source %u,%u %ux%u, edge top %u bottom %u side %u)\n",
++	    fLogicalW, fLogicalH, fSrcX, fSrcY, fSrcW, fSrcH, fEdgeTop, fEdgeBottom, fEdgeSide);
+ 	return true;
+ }
+ 
+@@ -511,12 +554,10 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+ 	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+-	/* 0172: 828: the inverse of the framebuffer's crop 11,0 806x1792 -> 1080x2400 */
+-	IOFixed nx = fScale828 ? (IOFixed)(((int64_t)(11 + x * 806 / 1080) << 16) / fLogicalW)
+-	    : fScale ? (IOFixed)(((int64_t)(15 + x * 720 / 1080) << 16) / fLogicalW)
++	/* 0183: the inverse of the framebuffer's crop rect (fSrcX/fSrcY/fSrcW/fSrcH) */
++	IOFixed nx = fScale ? (IOFixed)(((int64_t)(fSrcX + (int64_t)x * fSrcW / 1080) << 16) / fLogicalW)
+ 	    : (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+-	IOFixed ny = fScale828 ? (IOFixed)(((int64_t)(y * 1792 / 2400) << 16) / fLogicalH)
+-	    : fScale ? (IOFixed)(((int64_t)(12 + y * 1600 / 2400) << 16) / fLogicalH)
++	IOFixed ny = fScale ? (IOFixed)(((int64_t)(fSrcY + (int64_t)y * fSrcH / 2400) << 16) / fLogicalH)
+ 	    : (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
+ 	/* 0175 + 0071: no panel-space clamp. Clamp in the presented
+ 	 * fLogicalW x fLogicalH display to the full 0..fLogicalW-1 /
+@@ -527,8 +568,12 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	IOFixed ny_max = (IOFixed)(((int64_t)(fLogicalH - 1) << 16) / fLogicalH);
+ 	if (nx < 0) { nx = 0; } else if (nx > nx_max) { nx = nx_max; }
+ 	if (ny < 0) { ny = 0; } else if (ny > ny_max) { ny = ny_max; }
+-	if (x <= 0) { nx = 0; } else if (x >= 1080 - 1) { nx = nx_max; }
+-	if (y <= 0) { ny = 0; } else if (y >= 2400 - 1) { ny = ny_max; }
++	/*
++	 * 0183: no snap of the last panel pixel to the screen edge (0175). With the 750x1624 crop
++	 * that snapped x=1079 to 749/750 while x=1078 mapped to 734/750, a 15 px jump in the last
++	 * pixel: a back swipe that started at the very edge jumped out and back, which is the
++	 * "crooked side gestures". The edge bit below is what iOS's gestures read.
++	 */
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+ 		IOLockUnlock(fLock);
+@@ -536,18 +581,13 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	}
+ 	if (!was && down) {
+ 		/*
+-		 * Edge test in presented frames, not in panel pixels: a scaled
+-		 * canvas is 750x1624 inside the 1080x2400 panel (0129), so map
+-		 * x,y exactly the way the event coordinates are mapped below.
+-		 * Comparing raw panel x with fLogicalW put the edge band at
+-		 * x=701 and y=1575, i.e. the whole right and bottom third of
+-		 * the screen carried kIOHIDDigitizerEventFromEdgeTip.
++		 * 0183: the band is measured on the glass, not in the (cropped) logical frame, and it
++		 * is the system's own zones: 44 pt of status bar at the top (shade / Control Centre),
++		 * 20 pt at the bottom (home) and 20 pt at the sides (back swipe). 0071's 48 logical px
++		 * was only 54 panel px at the top, so a pull from the status bar had no edge bit.
+ 		 */
+-		/* 0172: the 828x1792 crop is 11,0 806x1792, same inverse as nx/ny. */
+-		int lx = fScale828 ? 11 + x * 806 / 1080 : fScale ? 15 + x * 720 / 1080 : x + fOffX;
+-		int ly = fScale828 ? y * 1792 / 2400 : fScale ? 12 + y * 1600 / 2400 : y + fOffY;
+-		fEdge[finger] = lx < SWEET_TOUCH_EDGE_PX || lx > fLogicalW - 1 - SWEET_TOUCH_EDGE_PX ||
+-		    ly < SWEET_TOUCH_EDGE_PX || ly > fLogicalH - 1 - SWEET_TOUCH_EDGE_PX;
++		fEdge[finger] = x < fEdgeSide || x > 1080 - 1 - fEdgeSide ||
++		    y < fEdgeTop || y > 2400 - 1 - fEdgeBottom;
+ 	} else if (!down) {
+ 		fEdge[finger] = false; /* not sticky across release / next touch */
+ 	}

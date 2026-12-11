@@ -3,7 +3,7 @@
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem]
-[--gpupool] [--scale2] [--xr|--xr-x-art] [--wlan] [--amp] [--gamut-srgb]
+[--gpupool] [--scale2] [--fill] [--xr|--xr-x-art] [--wlan] [--amp] [--gamut-srgb]
 [--bt-mac [AA:BB:CC:DD:EE:FF]]
 """
 import hashlib, os, struct, sys
@@ -113,7 +113,7 @@ def node(name, props=(), children=()):
 GPU_POOL_SIZE = 0x10000000
 
 
-def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wlan=False, amp=False, xr=False, x_art=False, gamut_srgb=False, bt_mac=None):
+def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, fill=False, wlan=False, amp=False, xr=False, x_art=False, gamut_srgb=False, bt_mac=None):
     # --xr (batch 1, SPEC_BATCH1-2026-11-28.md): 828x1792 @2x, the iPhone XR / 11 class (414x896 pt);
     # kernel 0172 selects it from disp0's canvas. Identity and /product stay the iPhone X's.
     scale2 = scale2 or xr
@@ -155,7 +155,7 @@ def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wla
         # for the iPhone X's 1125x2436 @3x (375x812 points); scale2=True
         # (--scale2) is 0129's experimental 750x1624 @2x frame, which the
         # kernel (0138) selects from disp0's canvas below.
-        ('display-scale', u32(2 if scale2 else 3)),
+        ('display-scale', u32(2 if (scale2 or fill) else 3)),
         # XNU derives IOPlatformUUID (gethostuuid) from these on arm; without
         # them CFPreferences cannot use kCFPreferencesCurrentHost (no ByHost
         # files), so e.g. DataMigration never records LastSystemVersion and
@@ -237,8 +237,8 @@ def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wla
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(828 if xr else 750 if scale2 else 1125)),
-            ('canvas-height', u32(1792 if xr else 1624 if scale2 else 2436)),
+            ('canvas-width', u32(828 if xr else 720 if fill else 750 if scale2 else 1125)),
+            ('canvas-height', u32(1792 if xr else 1600 if fill else 1624 if scale2 else 2436)),
         ])] + ([
         # Wi-Fi port (--wlan / SWEET_WLAN=1): launchd starts wifid only when the
         # device tree has a node with device_type "wlan" (com.apple.wifid
@@ -328,7 +328,7 @@ def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wla
 
 if __name__ == '__main__':
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
-                 gpupool='--gpupool' in sys.argv, scale2='--scale2' in sys.argv, xr='--xr' in sys.argv or '--xr-x-art' in sys.argv, x_art='--xr-x-art' in sys.argv, amp='--amp' in sys.argv,
+                 gpupool='--gpupool' in sys.argv, scale2='--scale2' in sys.argv, fill='--fill' in sys.argv, xr='--xr' in sys.argv or '--xr-x-art' in sys.argv, x_art='--xr-x-art' in sys.argv, amp='--amp' in sys.argv,
                  wlan='--wlan' in sys.argv, gamut_srgb='--gamut-srgb' in sys.argv, bt_mac=scan_bt_mac(sys.argv[1:]))
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)

@@ -1,3 +1,42 @@
+## 2026-12-11d: 0183 (touch edges/crop) + the TLMM base fix — build, boot, then the fill canvas
+
+**State.** The user's `bt-flip-idle4` boot (BT on) has Wi-Fi up and smooth animations; BT still
+`sw-ctrl low`, but that kernel predates 0180a (the thread runs before the radio). The DTS says
+0180's four rails were right; the missing piece is `rfclka2` (XO clock). The TLMM base was wrong:
+south = `0x3400000` (DT), north = +0x500000, west = +0x900000, so GPIO38-41 at `0x3d26000` were
+in the west tile — 0180 now uses `0x3426000`. `0183` maps touches through the framebuffer's crop
+rect (750/828/720/native), puts the edge bands in panel pixels (`sweetedge_top` 132 = the 44 pt
+status bar, bottom 60, side 58), removes 0175's 15 px last-pixel snap and sends the first move
+after a down at once. It also adds a 720x1600 @2x fill canvas. `check-patch.py` ok; both patches
+apply on a tree rebuilt from the repo (`~/cxnu` is stale).
+
+**1. CI** (`gh workflow run xnu.yml --ref gpu-k6a`): the artifact must carry `wait_wlan_radio`,
+`sweetedge_top`, `fSrcX` and `wantFill`. Then:
+```
+SWEET_SCALE=2 SWEETFB_HZ=60 SWEETIDLE=30 tools/sweet-gpu-image.sh /tmp/opencode/k4 touch-bt   "sweetmetal=1 metal_profile=1 sweetmetal_procs=backboardd,SpringBoard gpu_ts=1 sweetmetal_async=1    sweet_fbpool=1 gpu_slack=1 sweetddr=1 sweetmetal_fc_undef=1 sweetfb_bilinear=0 sweetfb_fade=4    sweettouchhz=60 sweetpmem=1 sweetsmmuwlan=1 sweetwifid=1 sweetusb=2 sweetbt=1"
+```
+Boot it (RAM, user confirms). In the ring: `SWEET HID: touch registered (750x1624 frames, source
+15,12 720x1600, edge top 132 bottom 60 side 58)`; `SWEET BT: thread up` **after**
+`flame wlan: the radio is up` (the wait works); Wi-Fi stays up; BT either passes `sw-ctrl high`
+(TLMM base was the bug) or still says `sw-ctrl low` (then `rfclka2` is the next change).
+
+**2. The user's hands, same boot.** Pull the shade from the status bar on the left and on the
+right (should open on the first try, no page scroll), back-swipe from both side edges, home swipe
+from the bottom, and a normal scroll starting near the top edge (must not accelerate).
+
+**3. Then the fill canvas A/B.** Same kernel, `SWEET_SCALE=fill` (canvas 720x1600 @2x, 360x800 pt):
+`SWEET FB: ... 720x1600 frames, source 0,0 720x1600 scaled to the panel`, `SWEET HID: ... (720x1600
+frames, source 0,0 720x1600, ...)`. Touches must map the whole glass (0..1079 -> 0..719,
+0..2399 -> 0..1599) with no crop and no bars; check whether SpringBoard's layout at 360x800 pt is
+acceptable (icon grid, status bar) before making it the default.
+
+**4. BT after that.** If `sw-ctrl` is still low with the south base, vote `rfclka2` (RPMh clock,
+not a vreg: needs a clock send, the way wland's QMP `{class: clock, res: ...}` does) and only then
+look at the UART/H4 path again.
+
+**5. Still pending.** `sudo tools/install-wifi-usbnet.sh` (never `--skip-rmtfs`),
+`sudo tools/sweet-root-tweaks.py /mnt/iosroot`, wland 0016 (built by `wifi.yml`, not installed).
+
 ## 2026-12-11c: 0180a + 0182a written; build and boot with BT on, then the display
 
 **State.** The A/B is decided: `bt-flip-idle3` (`sweetepoch=1797010629`, `sweetbt` absent) has Wi-Fi
