@@ -16,7 +16,7 @@ new file mode 100644
 index 0000000..50fba3a
 --- /dev/null
 +++ b/bsd/dev/sweet_bt.c
-@@ -0,0 +1,1079 @@
+@@ -0,0 +1,1085 @@
 +/*
 + * Qualcomm Bluetooth on a QUP GENI UART: a WCN3990 on sweet (k6a, SM7150), SE3 at 0x88c000, pins GPIO38-41,
 + * power from the shared WCN3990 rails (PM6150/PM6150L ldoa10 + ldoc1/ldoc2/ldoc10), power-on pulse, H4 identification
@@ -989,8 +989,8 @@ index 0000000..50fba3a
 +		goto done;
 +	}
 +	/*
-+	 * 0180a: with the radio up the chip is powered and running its Wi-Fi firmware: no rail vote and no
-+	 * power-on pulse from here (a 0xfc byte would be the first H4 byte of the BT channel instead).
++	 * 0180a: with the radio up the chip is powered and running its Wi-Fi firmware, so no rail vote from
++	 * here. 0180b: the BT power-on pulse still goes out (see below) -- it is the controller's own.
 +	 */
 +	radioUp = wait_wlan_radio(120);
 +	if (!radioUp) {
@@ -1009,12 +1009,18 @@ index 0000000..50fba3a
 +		static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
 +		bool answered = false;
 +
-+		/* WCN3990 power-on pulse at 115200 (one byte, no flow control), only when this thread powered the
-+		 * chip; with the radio up the chip already runs and the byte would be H4 data (0180a) */
++		/*
++		 * WCN3990 power-on pulse at 115200 (one byte, no flow control). 0180b: sent even when the
++		 * radio is up -- it is the controller's BT power-on command (mainline btqca
++		 * qca_send_power_pulse, QCA_WCN3990_POWERON_PULSE) and it goes out on the BT UART only,
++		 * which the WLAN never reads. 0180a skipped it and the 2026-12-12 boot (radio up, chip
++		 * powered by wland) still timed out every HCI_Reset: the BT core had never been told to
++		 * come up.
++		 */
 +		if (!uart_init(16, false)) {
 +			goto failed;
 +		}
-+		if (!radioUp) {
++		{
 +			static const uint8_t pulse[1] = { 0xfc };
 +
 +			if (transmit(pulse, sizeof(pulse))) {
