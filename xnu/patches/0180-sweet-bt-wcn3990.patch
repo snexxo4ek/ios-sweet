@@ -16,7 +16,7 @@ new file mode 100644
 index 0000000..50fba3a
 --- /dev/null
 +++ b/bsd/dev/sweet_bt.c
-@@ -0,0 +1,1097 @@
+@@ -0,0 +1,1109 @@
 +/*
 + * Qualcomm Bluetooth on a QUP GENI UART: a WCN3990 on sweet (k6a, SM7150), SE3 at 0x88c000, pins GPIO38-41,
 + * power from the shared WCN3990 rails (PM6150/PM6150L ldoa10 + ldoc1/ldoc2/ldoc10), power-on pulse, H4 identification
@@ -61,6 +61,7 @@ index 0000000..50fba3a
 +#include <kern/thread.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
++#include <IOKit/IOLib.h>        /* 0180d: IOSleep -- delay() is a busy wait */
 +
 +#include "sweet_bt.h"
 +#include "sweet_bt_hci.h"
@@ -182,13 +183,24 @@ index 0000000..50fba3a
 +static void
 +sleep_us(uint32_t us)
 +{
-+	delay((int)us);
++	/*
++	 * 0180d: delay() is a busy wait (cpu_pause), so a long one burns a core: the 120 s wait for
++	 * the Wi-Fi radio in the 2026-12-12 16:06 boot spun one CPU at 100 % for two minutes. Anything
++	 * from a millisecond up yields with IOSleep instead.
++	 */
++	if (us >= 1000) {
++		IOSleep(us / 1000);
++	} else {
++		delay((int)us);
++	}
 +}
 +
 +static void
 +sleep_ms(uint32_t ms)
 +{
-+	delay((int)ms * 1000);
++	if (ms != 0) {
++		IOSleep(ms);
++	}
 +}
 +
 +/* ---- power -------------------------------------------------------------------------------------------------- */
