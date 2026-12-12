@@ -1,0 +1,33 @@
+From: HakiOS
+Subject: [PATCH 0185] RedwoodGPU: tiny (<=8x8) surfaces skip the 64-byte row rule, so 1x1 solid colours get a drawable
+
+CollectionsPoster creates a 1x1 BGRA surface (16-byte rows) for the wallpaper; 0099 refuses every
+surface whose rows are not 64-byte aligned, so RedwoodGPUUserClient::surfaceBuffer() answered
+kIOReturnUnsupported and CoreAnimation logged
+
+  no drawable: the kernel would not describe surface 10: 0xe00002c7
+
+27 times in the 2026-12-12 boot -- that is the missing glyphs/icons class. A 1x1 (or up to 8x8)
+surface has one or two rows, so its pitch never matters; it is let through as it is.
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 2fea7d7..f940782 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1558,7 +1558,15 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 	 * 480-byte rows among them) and the GPU stopped after a minute. A surface
+ 	 * refused here is filled into a texture by eagl and read back (a copy).
+ 	 */
+-	if (!s->gpuPool && (s->bytesPerElement != 4 || s->planeCount > 1 || (s->bytesPerRow & 63) != 0)) {
++	/*
++	 * 0185: a solid colour of at most 8x8 is exempt from the 64-byte row rule: with one or two
++	 * rows the pitch never matters, and refusing it left CoreAnimation with no drawable at all
++	 * ("no drawable: the kernel would not describe surface 10: 0xe00002c7" -- the missing
++	 * glyphs and icons in the 2026-12-12 log, CollectionsPoster's 1x1 BGRA).
++	 */
++	const bool tiny = s->width <= 8 && s->height <= 8;
++	if (!s->gpuPool && (s->bytesPerElement != 4 || s->planeCount > 1 ||
++	    (!tiny && (s->bytesPerRow & 63) != 0))) {
+ 		static uint32_t refused;
+ 		if (refused++ < 16) {
+ 			char name[32];
