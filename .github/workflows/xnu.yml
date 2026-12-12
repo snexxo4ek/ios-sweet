@@ -62,10 +62,17 @@ jobs:
 
       - name: Deps
         run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install bash && curl -sL https://github.com/charmbracelet/gum/releases/download/v0.14.5/gum_0.14.5_Darwin_x86_64.tar.gz | tar -xz -C /usr/local/bin --strip-components=1 gum_0.14.5_Darwin_x86_64/gum
-          # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
+          # 2026-12-12: no brew. This Intel runner's Homebrew has no bottles for its macOS
+          # ("Homebrew no longer builds bottles for this configuration"), so `brew install bash`
+          # compiled from source and the step sat for ~40 min before the kernel build started.
+          # Nothing needs it: dxb/build.sh and xnu/patches/*.sh use nothing past bash 3.2 (no
+          # declare -A, namerefs, mapfile or ${x,,}), and jq, cmake and ninja are preinstalled on
+          # the macOS image -- exactly what build.sh's check_deps looks for.
+          curl -sL https://github.com/charmbracelet/gum/releases/download/v0.14.5/gum_0.14.5_Darwin_x86_64.tar.gz | tar -xz -C /usr/local/bin --strip-components=1 gum_0.14.5_Darwin_x86_64/gum
+          # build.sh only checks that xcodes exists (Xcode is preinstalled)
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
+          command -v jq cmake ninja gum xcodes
           sw_vers
           ls -d /Applications/Xcode*.app
           XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
