@@ -1,3 +1,14 @@
+## >>> 2026-12-12h CI::GLContext::init disassembled: the whole GL table is NULL, not one function
+
+**`ipsw dyld disass` on the 20H392 cache (from the IPSW's SystemCryptex, `~/dsc`):**
+- `0x194b384c0` = `CI::GLContext::init`. At `0x194b38540` it does `ldr x0,[x19,#0x188]; mov x8,sp; bl 0x194a0d314` -- fills a 0x2c8-byte table on the stack.
+- `0x194a0d314` -> `0x194b32614`, which first `memset(sp,0,0x2c8)` and then calls `0x194cbb000` = **`_objc_msgSend$getMacroContextPrivate`**; `cbz x0, 0x194b329e0` -> if that returns NULL the function returns with the table **all zero**.
+- The table entries are thunks like `ldr x1,[x0,#0xa90]; ldr x0,[x0]; br x1` (call the GL context's function pointer at that offset).
+- Back in `CI::GLContext::init`: `ldrb w8,[sp]` (the table's status byte, 0), `cbnz` skips the good path, it logs `ci_logger_render`, calls an unnamed helper, and when that returns 0 it **continues anyway**: `ldr x8,[sp,#0xe8]; ldr x0,[sp,#8]; mov w1,#0xb71 (GL_DEPTH_TEST); blr x8` -> pc 0. That is the crash: `glDisable(GL_DEPTH_TEST)` through a zeroed slot.
+- So it is **not one missing GL function**: `getMacroContextPrivate` (CoreImage's GL macro context) is NULL with our EAGL shim, the whole table stays zero, and CoreImage then calls through it. A stub for `glDisable` in `eagl.c` would not help; the fix is either a macro context CoreImage accepts (a faithful CGL/EAGL) or keeping CoreImage off the EAGL path (e.g. `+[EAGLContext alloc]` returning nil when the caller is CoreImage.framework, so `internalContextWithEAGLContext:` falls back to CPU/Metal). Not shipped: both need a device test.
+
+**Wallpaper port (`hakios-ref/components/wallpaper/inject_poster.c` 659 lines + `inject_wallpaper.m` 266):** the sources hook PosterBoard (`PBFInitialPosterHelper`/`PBFPosterExtensionDataStore`) and CollectionsPoster (rasterizing SwiftUI shape layers). Porting means `userland/wallpaper/`, a build step in `metal.yml`, a launchd `DYLD_INSERT_LIBRARIES` for `com.apple.PosterBoard` in `sweet-root-tweaks.py`, and a licence check on the HakiOS sources; not done in this pass.
+
 ## >>> 2026-12-12g daily boot: Wi-Fi + Safari work; the 4 s stalls are VisionKit's image analyser, the long-press crash is CoreImage GL
 
 **`logs/boot_log.txt` is the daily boot** (`sweetepoch=1797081556`, no `sweetbt`, sRGB): `flame wlan: the radio is up` (:2615), `exec wifid` (:698), Safari renders. FREEZE 21 lines, but 19 are the display-off "frames again" (the panel goes off after `sweetidle=30`); **2 real stalls of 4 s** (:5379, :7537) with touches during them.
