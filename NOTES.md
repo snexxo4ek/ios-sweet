@@ -1,3 +1,13 @@
+## >>> 2026-12-12c taps at the top/sides land elsewhere: 0175 scaled only half the coordinates
+
+**The boot is `shim-boot-touch-bt2.img`** (`sweetepoch=1797074011`, 750x1624, `exec wifid` at :699 -- the `wlan` node fix works, the Settings toggle is on).
+
+**Touch.** The logged taps cluster at y=1600..2100 whatever the user touched: `(792,2092)`, `(563,2114)`, `(1008,1980)`, `(1036,1962) edge`, `(603,1630)`, `(1023,1977) edge`, `(553,1629)`, `(536,1806)`, `(325,1792)`... Cause: the GT9896 reports the **DTS sensor space** (`panel-max 8640x19199`), but 0175 scaled a value only when it was already above the *panel* max (`if (px > 1079) px = px*1080/8640`). A point in the top-left eighth of the glass (sensor x<1080 or y<2400) therefore passed through **unscaled**: a tap at panel (129,245) was reported as (1036,1962). The same mixed values fed 0183's edge test, so a tap on the left got the right-edge bit. Fixed in 0175: every point is scaled. `check-patch.py` ok; the chain 0172→0175→...→0183 applies.
+
+**BT after 0180b.** The thread waits for the radio (:2902 onwards, after :2867), clocks/UART/loopback work, the 0xfc pulse is sent, and all four `HCI_Reset` still time out (:2916..:2950). No `sw-ctrl` line by design (`power_on()` skipped with the radio up). The pin roles match the DTS (`qupv3_se3_ctsrx` = gpio38/41, `rts` = 39, `tx` = 40; function `qup03` = 1). 0180c now logs the four pin configs after the mux and whether the pulse went out, so the next boot says whether the writes reach the TLMM (all-zero read-back = wrong base) instead of guessing.
+
+**Safari page black.** Boot-args differ from `boot_safari_ok.txt` only in `sweetepoch`, `sweetfb_hz` (safari carried 30 then 60; both logs say 60 Hz / 1 tick) and the new `sweetfbflip=1` + `sweetidle=30`. 0172 (828 path, backlight default off) and 0183 (touch + inert `wantFill`) do not change the 750 render path, and the ADT is P3 in both. So **flip is the only functional difference**; a `SWEETFBFLIP=0` image is built alongside to confirm in one boot.
+
 ## >>> 2026-12-12b Wi-Fi toggle off: the ADT had no `wlan` node (wifid never ran); BT pulse restored
 
 **The 12:50 boot is `shim-boot-touch-bt-fill.img`** (`sweetepoch=1797063786`, canvas 720x1600). 0183 is confirmed applied: `SWEET HID: touch registered (720x1600 frames, source 0,0 720x1600, edge top 132 bottom 60 side 58)` (:67) and `SWEET FB: ... 720x1600 frames, source 0,0 720x1600 scaled to the panel` (:69).
