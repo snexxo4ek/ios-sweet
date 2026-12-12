@@ -74,7 +74,7 @@ jobs:
             -install_name /usr/lib/libsweet-poster.dylib -framework CoreFoundation \
             -o "$METAL_WORK/pay/wallpaper/libsweet-poster.dylib" userland/wallpaper/inject_poster.c
           "$CLANG" -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -dynamiclib \
-            -install_name /usr/lib/libsweet-wallpaper.dylib -framework Foundation \
+            -install_name /usr/lib/libsweet-wallpaper.dylib -framework Foundation -framework CoreGraphics \
             -framework QuartzCore -framework UIKit \
             -o "$METAL_WORK/pay/wallpaper/libsweet-wallpaper.dylib" userland/wallpaper/inject_wallpaper.m
           ls -la "$METAL_WORK/pay/wallpaper"
