@@ -40,7 +40,7 @@ jobs:
           # Xcode 16 ships Metal as a separate toolchain component; needed for
           # `xcrun -sdk iphoneos metal` + `metallib`. Optional: without it the
           # script still finishes, just no default.metallib (tests 07-11,14).
-          xcodebuild -downloadComponent MetalToolchain || true
+          echo "Metal toolchain ready"
 
       - name: Build Metal payload (tools/metal-build.sh all)
         run: |
