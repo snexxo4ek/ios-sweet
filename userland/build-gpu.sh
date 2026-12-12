@@ -23,7 +23,9 @@ CLANG=$(xcrun --sdk iphoneos -f clang)
 # Mesa: mk-mesa-mac.sh expects to sit in userland/ (patches and redwood-drm in userland/mesa/).
 cp "$T/mesa/mk-mesa-mac.sh" "$T/mk-mesa-mac.sh"
 mkdir -p "$T/build-mesa"
-PATH=/opt/homebrew/opt/bison/bin:$PATH bash "$T/mk-mesa-mac.sh" || {
+# bison from Homebrew: /opt/homebrew on an arm64 runner (userland.yml), /usr/local on the
+# Intel one (metal.yml, which now builds this library too)
+PATH=/opt/homebrew/opt/bison/bin:/usr/local/opt/bison/bin:$PATH bash "$T/mk-mesa-mac.sh" || {
 	tail -50 "$T/build-mesa/meson-setup.log" 2>/dev/null || true
 	tail -80 "$T/build-mesa/ninja.log" 2>/dev/null || true
 	exit 1

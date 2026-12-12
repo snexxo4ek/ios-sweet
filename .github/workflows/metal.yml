@@ -48,6 +48,37 @@ jobs:
         env:
           METAL_WORK: ${{ env.METAL_WORK }}
 
+      - name: Donors for the GL library (pinned, same SHAs as userland.yml)
+        run: |
+          git clone -q https://github.com/MakrSas/ios-topaz donor/topaz
+          git -C donor/topaz checkout -q e4772911e116ab4ab6c4ac1f38e6106fefe8b483
+          git clone -q https://github.com/oosexgang/hackios-xnu-kernel donor/hackios
+          git -C donor/hackios checkout -q a3384e031eb1e605cf37adaefc19991f04f6274b
+
+      - name: Build the GL library (eagl.c + Mesa, with the CoreImage nil fix)
+        run: |
+          # userland/eagl-sweet.py makes -[EAGLContext initWithAPI:] return nil when the caller
+          # is CoreImage.framework: CI::GLContext::init otherwise builds a zero GL table and calls
+          # through it (NOTES 2026-12-12h), which is the MobileSMS/Safari/Notes/Maps crash.
+          bash userland/build-gpu.sh donor out-gpu
+          mkdir -p "$METAL_WORK/pay/gpu"
+          cp -R out-gpu/. "$METAL_WORK/pay/gpu/"
+          ls -la "$METAL_WORK/pay/gpu"
+
+      - name: Build wallpaper dylibs (inject_poster, inject_wallpaper)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CLANG=$(xcrun --sdk iphoneos -f clang)
+          mkdir -p "$METAL_WORK/pay/wallpaper"
+          "$CLANG" -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -dynamiclib \
+            -install_name /usr/lib/libsweet-poster.dylib -framework CoreFoundation \
+            -o "$METAL_WORK/pay/wallpaper/libsweet-poster.dylib" userland/wallpaper/inject_poster.c
+          "$CLANG" -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -dynamiclib \
+            -install_name /usr/lib/libsweet-wallpaper.dylib -framework Foundation \
+            -framework QuartzCore -framework UIKit \
+            -o "$METAL_WORK/pay/wallpaper/libsweet-wallpaper.dylib" userland/wallpaper/inject_wallpaper.m
+          ls -la "$METAL_WORK/pay/wallpaper"
+
       - name: Show payload
         run: |
           echo "METAL_WORK=$METAL_WORK"
@@ -56,6 +87,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         name: Upload redwood-metal pay/
+        if: always()
         with:
           name: redwood-metal
           path: ${{ env.METAL_WORK }}/pay/

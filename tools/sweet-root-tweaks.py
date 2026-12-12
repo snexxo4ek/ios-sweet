@@ -282,6 +282,62 @@ def static_wallpaper(root):
           'not .cpbitmap; runtime restoreDefaultWallpaper separate)')
 
 
+def poster_inject(root, dylib=None):
+    """Put libsweet-poster.dylib into PosterBoard (2026-12-12).
+
+    PosterBoard's first poster on this product type is com.apple.MercuryPoster (a Metal 3D
+    scene) and CollectionsPoster only emits a 1x1 surface, so the home/lock wallpaper is
+    black. userland/wallpaper/inject_poster.c (ported from HakiOS, APSL-2.0) replaces Mercury
+    with CollectionsPoster showing the default wallpaper from inside PosterBoard.
+
+    PosterBoard is an app that launchd starts from
+    System/Library/LaunchAngels/com.apple.PosterBoard.plist; launchd passes that plist's
+    EnvironmentVariables to the process, so DYLD_INSERT_LIBRARIES loads the dylib (this port
+    has no AMFI to strip it). A no-op when the dylib was not built.
+    """
+    src = dylib or os.environ.get('SWEET_POSTER_DYLIB')
+    if not src:
+        here = os.path.dirname(os.path.abspath(__file__))
+        for candidate in (os.path.join(here, '..', 'metal-work/pay/wallpaper/libsweet-poster.dylib'),
+                          os.path.join(here, '..', 'userland/wallpaper/libsweet-poster.dylib')):
+            if os.path.isfile(candidate):
+                src = candidate
+                break
+    if not src or not os.path.isfile(src):
+        print('poster: libsweet-poster.dylib not found (build metal.yml, or pass --poster-dylib); skipped')
+        return
+    dst = os.path.join(root, 'usr/lib/libsweet-poster.dylib')
+    try:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(src, dst)
+        os.chmod(dst, 0o755)
+    except OSError as ex:
+        print(f'poster: cannot install {dst}: {ex}')
+        return
+    plist_path = os.path.join(root, 'System/Library/LaunchAngels/com.apple.PosterBoard.plist')
+    if not os.path.isfile(plist_path):
+        print(f'poster: dylib installed, but no {os.path.relpath(plist_path, root)} to inject into')
+        return
+    try:
+        with open(plist_path, 'rb') as f:
+            plist = plistlib.load(f)
+        env = plist.get('EnvironmentVariables')
+        if not isinstance(env, dict):
+            env = {}
+        env['DYLD_INSERT_LIBRARIES'] = '/usr/lib/libsweet-poster.dylib'
+        plist['EnvironmentVariables'] = env
+        backup = plist_path + '.orig'
+        if not os.path.exists(backup):
+            shutil.copyfile(plist_path, backup)
+        with open(plist_path, 'wb') as f:
+            plistlib.dump(plist, f)
+    except (OSError, ValueError) as ex:
+        print(f'poster: cannot edit {os.path.relpath(plist_path, root)}: {ex}')
+        return
+    print(f'poster: {os.path.basename(src)} -> {os.path.relpath(dst, root)} + DYLD_INSERT_LIBRARIES in '
+          f'{os.path.relpath(plist_path, root)} (Mercury -> Collections + default wallpaper, UNVERIFIED)')
+
+
 def apps(root):
     """Make iOS index the .app bundles copied into /Applications/.
 
@@ -371,15 +427,24 @@ def apps(root):
 
 
 def main():
-    if len(sys.argv) != 2 or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
+    args = sys.argv[1:]
+    poster_dylib = None
+    if '--poster-dylib' in args:
+        i = args.index('--poster-dylib')
+        if i + 1 >= len(args):
+            sys.exit(__doc__)
+        poster_dylib = args[i + 1]
+        del args[i:i + 2]
+    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
-    root = sys.argv[1]
+    root = args[0]
     launchd(root)
     containers(root)
     activation(root)
     audio(root)
     apps(root)
     wallpaper(root)
+    poster_inject(root, poster_dylib)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})

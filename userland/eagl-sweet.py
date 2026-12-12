@@ -503,6 +503,55 @@ sub('\te->attaching += now_us() - began;\n\tif (attached++ < 24) {',
 # start-up
 sub('\tif (class == Nil) {\n', '\tsw_init();\n\tif (class == Nil) {\n')
 
+# 2026-12-12: CoreImage on this EAGL. CI::GLContext::init builds its table of GL entry points from
+# -[EAGLContext getMacroContextPrivate] (NOTES 2026-12-12h). With this EAGL the table comes back
+# zero -- the macro context is not a CGL context -- and CI then calls through a NULL slot: MobileSMS,
+# Safari's context-menu preview, Notes and Maps die at pc 0 with lr = CI::GLContext::init + 204.
+# CoreImage creates the EAGLContext itself inside +[CIContext internalContextWithEAGLContext:options:]
+# and arm64 objc_msgSend keeps LR, so __builtin_return_address(0) in -initWithAPI: is CI's own call
+# site: return nil and CI falls back to its CPU renderer. CoreAnimation's contexts do not come from
+# CoreImage.framework, so the compositor is untouched.
+sub('#include <CoreFoundation/CoreFoundation.h>\n#include <IOKit/IOKitLib.h>\n',
+    '#include <CoreFoundation/CoreFoundation.h>\n#include <dlfcn.h>\n#include <IOKit/IOKitLib.h>\n')
+
+sub('''static id
+my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
+{
+	struct eagl *e;
+	unsigned place;
+
+	(void)selector;
+	(void)properties;
+''', '''/*
+ * 2026-12-12: true when return_address is in CoreImage.framework (see the note at the top of the
+ * sweet changes: CI's EAGL context has no macro context here, and CI::GLContext::init then calls a
+ * NULL GL entry point).
+ */
+static int
+sweet_caller_is_coreimage(void *return_address)
+{
+	Dl_info info;
+
+	if (dladdr(return_address, &info) == 0 || info.dli_fname == NULL) {
+		return 0;
+	}
+	return strstr(info.dli_fname, "CoreImage.framework") != NULL;
+}
+
+static id
+my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
+{
+	struct eagl *e;
+	unsigned place;
+
+	(void)selector;
+	(void)properties;
+	if (sweet_caller_is_coreimage(__builtin_return_address(0))) {
+		say("redwood-gl: CoreImage asks for an EAGLContext: nil, it renders on the CPU (no GL macro context here)\\n");
+		return nil;
+	}
+''')
+
 
 open(dst, 'w').write(c)
 print('eagl-sweet: applied')

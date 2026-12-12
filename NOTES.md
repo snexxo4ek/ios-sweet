@@ -1,3 +1,11 @@
+## >>> 2026-12-12i CoreImage EAGL nil + wallpaper dylibs: code and one-run metal.yml
+
+**CoreImage (path b).** `userland/eagl-sweet.py` now inserts into eagl.c: `#include <dlfcn.h>`, a `sweet_caller_is_coreimage(void *ra)` helper (`dladdr` + `strstr("CoreImage.framework")`) and, at the top of `my_initWithAPI`, `if (sweet_caller_is_coreimage(__builtin_return_address(0))) return nil;`. arm64 objc_msgSend keeps LR, so the return address is CI's own `internalContextWithEAGLContext:` call site; CI then falls back to its CPU renderer instead of building the zero GL table and calling `glDisable(GL_DEPTH_TEST)` through slot 0xe8 (NOTES 2026-12-12h). Applied to the pinned topaz eagl.c (`e4772911…`) locally: `eagl-sweet: applied`, and the emitted C has the check with a proper `\n`. CoreAnimation's contexts do not come from CoreImage.framework.
+
+**Wallpaper.** `userland/wallpaper/` holds `inject_poster.c` (659 lines) and `inject_wallpaper.m` (266) ported verbatim from HakiOS (`hakios-ref/components/wallpaper/`, APSL-2.0 per its README/NOTICE; same terms as the 0180 Bluetooth port), with a header naming the products and a `NOTICE.md`. `tools/sweet-root-tweaks.py` gained `poster_inject(root, dylib)` (+ `--poster-dylib`): it installs `usr/lib/libsweet-poster.dylib` and adds `DYLD_INSERT_LIBRARIES` to `System/Library/LaunchAngels/com.apple.PosterBoard.plist` (PosterBoard is an app started by launchd through LaunchAngels; the plist is backed up to `.orig`).
+
+**One CI run.** `metal.yml` now also (a) clones the pinned topaz/hackios donors, (b) builds the GL library with `userland/build-gpu.sh` (so the eagl fix is in the same run; `build-gpu.sh` now looks for Homebrew bison in both `/opt/homebrew` and `/usr/local`), (c) builds `libsweet-poster.dylib` and `libsweet-wallpaper.dylib` into `pay/wallpaper/`, and (d) uploads the artifact with `if: always()`. Local checks: `eagl-sweet.py` applied to the real eagl.c, `py_compile` of eagl-sweet.py and sweet-root-tweaks.py, `yaml.safe_load` of metal.yml (9 steps). The HakiOS sources are built for non-ARC (they use `retain`/`release`), so no `-fobjc-arc`.
+
 ## >>> 2026-12-12h CI::GLContext::init disassembled: the whole GL table is NULL, not one function
 
 **`ipsw dyld disass` on the 20H392 cache (from the IPSW's SystemCryptex, `~/dsc`):**
