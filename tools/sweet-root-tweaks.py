@@ -101,6 +101,16 @@ DISABLED_DAEMONS = {
     'com.apple.chronod',
     'com.apple.analyticsd',
     'com.apple.ReportCrash',
+    # 2026-12-12: VisionKit's in-process image analyser (VKImageAnalyzerMadInterface) sends a
+    # multi-part request to mediaanalysisd and waits for the reply: logs/boot_log.txt has a 4 s
+    # UI stall whose only blocked thread resolves to
+    # -[VKImageAnalyzerMadInterface handleCompletionForMultiPartRequest:...]_block_invoke_4, and
+    # MobilePhone was killed by the watchdog at the same code. With the daemon gone the request
+    # fails at once instead of holding the UI (Visual Look Up / Live Text stop working; the
+    # Emoji/static wallpapers and the rest are unaffected).
+    'com.apple.mediaanalysisd',
+    'com.apple.mediaanalysisd.service',
+    'com.apple.photoanalysisd',
 }
 
 # App extensions are launched through launchd's AppExtensions table, not through
