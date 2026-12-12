@@ -114,7 +114,7 @@ diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
  			return EIO;
  		}
  	}
-@@ -440,15 +468,43 @@ touch_goodix(void)
+@@ -440,15 +468,46 @@ touch_goodix(void)
  		unsigned px = touch_be16(p + 2), py = touch_be16(p + 4);
  		/* Low nibble 1/3 denotes pen data in the vendor parser. */
  		if ((p[0] & 15u) == 1u || (p[0] & 15u) == 3u || id >= TOUCH_MAX ||
@@ -142,12 +142,15 @@ diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
 +			touch_event_fail("range", p, GOODIX_POINT_LEN);
 +			continue;
 +		}
-+		if (px > GOODIX_PANEL_MAX_X - 1u) {
-+			px = (unsigned)(((uint64_t)px * GOODIX_PANEL_MAX_X) / GOODIX_SENSOR_MAX_X);
-+		}
-+		if (py > GOODIX_PANEL_MAX_Y - 1u) {
-+			py = (unsigned)(((uint64_t)py * GOODIX_PANEL_MAX_Y) / GOODIX_SENSOR_MAX_Y);
-+		}
++		/*
++		 * 0184: the GT9896 reports the DTS sensor space (panel-max 8640x19199), not pixels.
++		 * 0175 scaled only the values above 1079/2399, so a point in the top-left eighth of
++		 * the glass (sensor x<1080 or y<2400) passed through unscaled and a tap landed
++		 * hundreds of px away (2026-12-12: taps at the top and sides "jumped"); the edge
++		 * test then ran on those mixed coordinates too. Scale every point.
++		 */
++		px = (unsigned)(((uint64_t)px * GOODIX_PANEL_MAX_X) / GOODIX_SENSOR_MAX_X);
++		py = (unsigned)(((uint64_t)py * GOODIX_PANEL_MAX_Y) / GOODIX_SENSOR_MAX_Y);
  		mask |= 1u << id;
  		x[id] = (int)px;
  		y[id] = (int)py;

@@ -16,7 +16,7 @@ new file mode 100644
 index 0000000..50fba3a
 --- /dev/null
 +++ b/bsd/dev/sweet_bt.c
-@@ -0,0 +1,1085 @@
+@@ -0,0 +1,1097 @@
 +/*
 + * Qualcomm Bluetooth on a QUP GENI UART: a WCN3990 on sweet (k6a, SM7150), SE3 at 0x88c000, pins GPIO38-41,
 + * power from the shared WCN3990 rails (PM6150/PM6150L ldoa10 + ldoc1/ldoc2/ldoc10), power-on pulse, H4 identification
@@ -341,6 +341,15 @@ index 0000000..50fba3a
 +	pin_mux(BT_PIN_RX, 0, BT_PIN_MUX);
 +	pin_mux(BT_PIN_RTS, 1, BT_PIN_MUX);    /* pull down */
 +	pin_mux(BT_PIN_TX, 3, BT_PIN_MUX);     /* pull up */
++	/* 0180c: read the four configs back. If they stay 0 the writes are not reaching the TLMM
++	 * (wrong base) and the UART never reaches the chip, which is what every HCI_Reset timeout
++	 * so far would look like. */
++	BTSAY("pins after mux (south %#x): gpio38 %#x gpio39 %#x gpio40 %#x gpio41 %#x\n",
++	    (unsigned)BT_TLMM_SOUTH_PA,
++	    rd(tlmm_south + BT_TLMM_SOUTH_OFF(BT_PIN_CTS)),
++	    rd(tlmm_south + BT_TLMM_SOUTH_OFF(BT_PIN_RTS)),
++	    rd(tlmm_south + BT_TLMM_SOUTH_OFF(BT_PIN_TX)),
++	    rd(tlmm_south + BT_TLMM_SOUTH_OFF(BT_PIN_RX)));
 +
 +	wr(SE(0xe18), 0);                 /* GSI events off, FIFO mode */
 +	wr(SE(M_IRQ_CLEAR), 0xffffffff);
@@ -1024,7 +1033,10 @@ index 0000000..50fba3a
 +			static const uint8_t pulse[1] = { 0xfc };
 +
 +			if (transmit(pulse, sizeof(pulse))) {
++				BTSAY("power-on pulse 0xfc at 115200 sent (radio %s)\n", radioUp ? "up" : "down");
 +				sleep_ms(100);
++			} else {
++				BTSAY("power-on pulse 0xfc could not be sent\n");
 +			}
 +		}
 +		uart_stop_rx();
