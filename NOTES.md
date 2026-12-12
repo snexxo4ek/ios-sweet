@@ -1,3 +1,12 @@
+## >>> 2026-12-12d CI: brew install bash was the 40-minute Deps step; touch/BT/Safari images built
+
+**Deps.** The user cancelled 48970172445 because it sat in `Deps` for 40 min. That step ran `brew install bash`, and this Intel runner's Homebrew now says "Homebrew no longer builds bottles for this configuration", so bash was compiled from source. Checked dxb/build.sh and all `xnu/patches/*.sh`: no `declare -A`, nameref, `mapfile` or `${x,,}`, so bash 3.2 is enough. The step now installs only the prebuilt `gum` tarball and the `xcodes` stub, and checks `command -v jq cmake ninja gum xcodes` (all preinstalled). Commit `58460e8`.
+
+**Built.** CI `xnu` 48970520940 @ `58460e8` succeeded; kernel sha256 `6f1ab0abd0f9a10320fffb9298b8afc2ec476ca3854bcb7ef32644377c14b197` with `pins after mux` x1 and `power-on pulse 0xfc` x2 (0180c), `sweetedge_top` (0183), `sweetbacklight` (0172). Only 0077 and dxb's own patches were skipped. Images (all `SWEET_WLAN=1`, `flame,wcn3990` in the ADT, `RAMDISK MATCH`):
+- `shim/out/shim-boot-touch-fix.img` `48fbeab5f42d1f6e33e87c15e7eaddc6d7694f654f7ae046b7f7c0024ce8c1ed` (750x1624, flip 1);
+- `shim/out/shim-boot-touch-fix-noflip.img` `047890b8e1bab4a2f215fb323a33bf04b6e335a0d78502e813263804d1490d9f` (750x1624, flip 0 -- the Safari A/B);
+- `shim/out/shim-boot-touch-fix-fill.img` `8299731caf5e3b1b6f42d3d050c8f17e599feacb45278b6f8184d8f8770ee3e1` (720x1600, flip 1). Not booted.
+
 ## >>> 2026-12-12c taps at the top/sides land elsewhere: 0175 scaled only half the coordinates
 
 **The boot is `shim-boot-touch-bt2.img`** (`sweetepoch=1797074011`, 750x1624, `exec wifid` at :699 -- the `wlan` node fix works, the Settings toggle is on).
