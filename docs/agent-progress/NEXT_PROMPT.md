@@ -10,8 +10,11 @@ status bar, bottom 60, side 58), removes 0175's 15 px last-pixel snap and sends 
 after a down at once. It also adds a 720x1600 @2x fill canvas. `check-patch.py` ok; both patches
 apply on a tree rebuilt from the repo (`~/cxnu` is stale).
 
-**1. CI** (`gh workflow run xnu.yml --ref gpu-k6a`): the artifact must carry `wait_wlan_radio`,
-`sweetedge_top`, `fSrcX` and `wantFill`. Then:
+**1. Boot the built images** (CI 48872790299 succeeded; kernel `f6ec5729…`, it has 0172
+(`sweetbacklight`, `SWEET BL`) and 0183 (`sweetedge_top`, `edge top ...`)):
+`shim/out/shim-boot-touch-bt.img` `278936b2…` (750x1624) first, then
+`shim/out/shim-boot-touch-bt-fill.img` `1faf904e…` (720x1600) as the second boot. RAM only, user
+confirms. (Kept below: how they were built.)
 ```
 SWEET_SCALE=2 SWEETFB_HZ=60 SWEETIDLE=30 tools/sweet-gpu-image.sh /tmp/opencode/k4 touch-bt   "sweetmetal=1 metal_profile=1 sweetmetal_procs=backboardd,SpringBoard gpu_ts=1 sweetmetal_async=1    sweet_fbpool=1 gpu_slack=1 sweetddr=1 sweetmetal_fc_undef=1 sweetfb_bilinear=0 sweetfb_fade=4    sweettouchhz=60 sweetpmem=1 sweetsmmuwlan=1 sweetwifid=1 sweetusb=2 sweetbt=1"
 ```
