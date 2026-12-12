@@ -6,6 +6,11 @@
 
 **Safari.** `com.apple.WebKit.GPU` starts in both boots and takes no Metal (`SWEET SURF: com.apple.WebKit.GPU sel 44`, "0 IOSurfaces taken as buffers"); the page is composited by backboardd. The new boot is the first with a RGhA/P3 surface and 27 tiny-surface refusals. Built an sRGB A/B (`SWEET_GAMUT=srgb`, ADT has `sRGB`, no `P3`): `shim-boot-touch-fix-srgb.img` `85724fd1…`, `shim-boot-touch-fix-srgb-noflip.img` `25c7b427…`.
 
+**Built 2026-12-12 15:40 MSK.** CI `xnu` 48975105956 @ `0d537f2` succeeded (only 0077 and dxb's own patches skipped, so 0185 applied); kernel sha256 `5b430b91e05a7f8ba37b2552b2c04e55fecd191dffb83264513c18db47db3794`. Images (all `SWEET_WLAN=1`, 750x1624, `RAMDISK MATCH`):
+- `shim/out/shim-boot-t0185-p3.img` `9b5b6bcc5d14a4ceda51e4203422528bae2b00a9cc06cb79ff561e9585e8c3e2` (P3, flip 1);
+- `shim/out/shim-boot-t0185-srgb.img` `29c45a021644a5c07558dfc0b5d98f8b9217b5c8b95b67de6a23f683451b190b` (sRGB, flip 1);
+- `shim/out/shim-boot-t0185-srgb-noflip.img` `53e0bfed21ed676e7268e1c2b1e68f8f0804758c4f52b734cb2a629f7284eb06` (sRGB, flip 0). Not booted.
+
 ## >>> 2026-12-12d CI: brew install bash was the 40-minute Deps step; touch/BT/Safari images built
 
 **Deps.** The user cancelled 48970172445 because it sat in `Deps` for 40 min. That step ran `brew install bash`, and this Intel runner's Homebrew now says "Homebrew no longer builds bottles for this configuration", so bash was compiled from source. Checked dxb/build.sh and all `xnu/patches/*.sh`: no `declare -A`, nameref, `mapfile` or `${x,,}`, so bash 3.2 is enough. The step now installs only the prebuilt `gum` tarball and the `xcodes` stub, and checks `command -v jq cmake ninja gum xcodes` (all preinstalled). Commit `58460e8`.
