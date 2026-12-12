@@ -8,6 +8,8 @@
 
 **Safari page black.** Boot-args differ from `boot_safari_ok.txt` only in `sweetepoch`, `sweetfb_hz` (safari carried 30 then 60; both logs say 60 Hz / 1 tick) and the new `sweetfbflip=1` + `sweetidle=30`. 0172 (828 path, backlight default off) and 0183 (touch + inert `wantFill`) do not change the 750 render path, and the ADT is P3 in both. So **flip is the only functional difference**; a `SWEETFBFLIP=0` image is built alongside to confirm in one boot.
 
+**CI: the artifact step broke on a literal glob (fixed).** Run 48969551991 was cancelled by the user at 5m58s, and its always() steps then failed: `The path for one of the files in artifact is not valid: /kdk-libs/lib*.members.txt`. With no KDK on the runner, the `for lib in .../lib*.a` glob stays literal, `basename "lib*.a" .a` is `lib*`, and the diagnostic step wrote `out/kdk-libs/lib*.members.txt`; `upload-artifact` rejects `*`. The loop now has `[ -f "$lib" ] || continue`. The same bug would have failed the upload of a *successful* build on this runner image.
+
 ## >>> 2026-12-12b Wi-Fi toggle off: the ADT had no `wlan` node (wifid never ran); BT pulse restored
 
 **The 12:50 boot is `shim-boot-touch-bt-fill.img`** (`sweetepoch=1797063786`, canvas 720x1600). 0183 is confirmed applied: `SWEET HID: touch registered (720x1600 frames, source 0,0 720x1600, edge top 132 bottom 60 side 58)` (:67) and `SWEET FB: ... 720x1600 frames, source 0,0 720x1600 scaled to the panel` (:69).
