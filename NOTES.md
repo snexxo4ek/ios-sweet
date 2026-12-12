@@ -1,3 +1,17 @@
+## >>> 2026-12-12j the artifact was installed at the wrong paths: gpu/ and wallpaper/ instead of /topaz/lib and /usr/lib
+
+**Log (`logs/boot_log.txt`, `sweetepoch=1797081556` = the daily kernel; `logs/check_new_dylibs.txt`).** 0 `redwood-gl` lines, 0 `CoreImage asks for an EAGLContext`; MobileSMS still `pc 0, lr 0x1b8b6058c` with slide `0x24028000` -> unslid **`0x194b3858c` = `CI::GLContext::init + 204`**. So the new `libtopaz-gl.dylib` was not the one running.
+
+**Why: the artifact's layout and the install command.** metal.yml put the GL build in `pay/gpu/` and the poster dylibs in `pay/wallpaper/`; `cp -a "$PAY"/. /mnt/iosroot/` copied them to `<root>/gpu/` and `<root>/wallpaper/`. The loader is `topaz_inject.c` (inserted into backboardd), which does `dlopen("/topaz/lib/libtopaz-gl.dylib")` (`#define TOPAZ_GL`), and `bbd_wrap.c` names `/topaz/lib/libtopaz-inject.dylib`. So the old `/topaz/lib/libtopaz-gl.dylib` stayed in use. The same `cp` put `libsweet-poster.dylib` at `<root>/wallpaper/`; the poster dylib is loaded from `/usr/lib` by the LaunchAngels plist, so unless `--poster-dylib` was given with the right source it never reached the loader. PosterBoard still aborts (`sig 6`, the pre-existing uncaught exception) and the poster extensions now crash with `sig 5` (GradientPosterEx, EmojiPosterExten, WeatherPoster, ExtragalacticPos), which is new.
+
+**Fixed.** metal.yml now writes `pay/topaz/lib/libtopaz-gl.dylib` (+ `libtopaz-inject`, `libOSMesa`) and `pay/usr/lib/libsweet-{poster,wallpaper}.dylib`, i.e. `pay/` mirrors the root and a plain `cp -a pay/. <root>/` is right. `tools/sweet-root-tweaks.py` gained `--payload DIR`: `payload_install()` maps both layouts (`gpu/`->`topaz/lib/`, `wallpaper/`->`usr/lib/`, root-relative trees as they are) and `poster_inject()` now accepts an already installed `<root>/usr/lib/libsweet-poster.dylib` (no `--poster-dylib` needed). Tested on a fake root/payload: `topaz/lib/libtopaz-gl.dylib`, `usr/lib/libsweet-poster.dylib`, the RedwoodMetal bundle and `EnvironmentVariables = {DYLD_INSERT_LIBRARIES = /usr/lib/libsweet-poster.dylib}` in `System/Library/LaunchAngels/com.apple.PosterBoard.plist` all land.
+
+**To install the current artifact without a rebuild:**
+```
+sudo python3 tools/sweet-root-tweaks.py /mnt/iosroot --payload <artifact>/pay
+```
+and check on the image: `ls -l /mnt/iosroot/topaz/lib/libtopaz-gl.dylib` (new mtime), `ls -l /mnt/iosroot/usr/lib/libsweet-poster.dylib`, `plutil -p /mnt/iosroot/System/Library/LaunchAngels/com.apple.PosterBoard.plist`.
+
 ## >>> 2026-12-12i CoreImage EAGL nil + wallpaper dylibs: code and one-run metal.yml
 
 **CoreImage (path b).** `userland/eagl-sweet.py` now inserts into eagl.c: `#include <dlfcn.h>`, a `sweet_caller_is_coreimage(void *ra)` helper (`dladdr` + `strstr("CoreImage.framework")`) and, at the top of `my_initWithAPI`, `if (sweet_caller_is_coreimage(__builtin_return_address(0))) return nil;`. arm64 objc_msgSend keeps LR, so the return address is CI's own `internalContextWithEAGLContext:` call site; CI then falls back to its CPU renderer instead of building the zero GL table and calling `glDisable(GL_DEPTH_TEST)` through slot 0xe8 (NOTES 2026-12-12h). Applied to the pinned topaz eagl.c (`e4772911…`) locally: `eagl-sweet: applied`, and the emitted C has the check with a proper `\n`. CoreAnimation's contexts do not come from CoreImage.framework.

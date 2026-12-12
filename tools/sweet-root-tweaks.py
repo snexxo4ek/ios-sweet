@@ -282,6 +282,68 @@ def static_wallpaper(root):
           'not .cpbitmap; runtime restoreDefaultWallpaper separate)')
 
 
+# Where the pieces of a metal/userland payload have to end up. The Metal build's pay/ mirrors
+# the root already (pay/System/Library/Extensions/RedwoodMetal.bundle); the GL library and the
+# wallpaper dylibs are build outputs with fixed destinations:
+#   topaz_inject.c (inserted into backboardd) dlopens /topaz/lib/libtopaz-gl.dylib;
+#   the poster dylib is loaded from /usr/lib by the LaunchAngels plist.
+PAYLOAD_MAP = (
+    ('gpu', 'topaz/lib'),           # metal.yml before 2026-12-12 put the GL build here
+    ('wallpaper', 'usr/lib'),       # ... and the poster dylibs here
+    ('topaz/lib', 'topaz/lib'),
+    ('usr/lib', 'usr/lib'),
+)
+
+
+def payload_install(root, payload):
+    """Install an artifact's pay/ tree into the root at the paths the phone loads from.
+
+    `cp -a pay/. /mnt/iosroot/` is not enough for the 2026-12-12 artifact: it put
+    libtopaz-gl.dylib at <root>/gpu/ (the loader reads /topaz/lib/) and the poster dylibs at
+    <root>/wallpaper/ (loaded from /usr/lib/), so the CoreImage fix and the wallpaper never
+    ran (NOTES 2026-12-12j). This maps both the old and the new layout. Files that are
+    already root-relative (System/..., usr/..., private/...) are copied as they are.
+    """
+    if not os.path.isdir(payload):
+        print(f'payload: {payload} is not a directory; skipped')
+        return 0
+    copied = 0
+    for sub, dest in PAYLOAD_MAP:
+        src = os.path.join(payload, sub)
+        if not os.path.isdir(src):
+            continue
+        dst = os.path.join(root, dest)
+        os.makedirs(dst, exist_ok=True)
+        for name in os.listdir(src):
+            f = os.path.join(src, name)
+            if not os.path.isfile(f):
+                continue
+            try:
+                shutil.copyfile(f, os.path.join(dst, name))
+                os.chmod(os.path.join(dst, name), 0o755)
+                copied += 1
+            except OSError as ex:
+                print(f'payload: cannot install {f}: {ex}')
+    # the Metal plug-in and anything else already laid out as the root
+    for top in ('System', 'usr', 'private', 'Library', 'topaz'):
+        src = os.path.join(payload, top)
+        if not os.path.isdir(src):
+            continue
+        for d, _, files in os.walk(src):
+            rel = os.path.relpath(d, payload)
+            dst_dir = os.path.join(root, rel)
+            os.makedirs(dst_dir, exist_ok=True)
+            for name in files:
+                try:
+                    shutil.copyfile(os.path.join(d, name), os.path.join(dst_dir, name))
+                    copied += 1
+                except OSError as ex:
+                    print(f'payload: cannot install {os.path.join(d, name)}: {ex}')
+    print(f'payload: {copied} file(s) from {payload} into {root} (gpu->topaz/lib, wallpaper->usr/lib, '
+          'root-relative trees as they are)')
+    return copied
+
+
 def poster_inject(root, dylib=None):
     """Put libsweet-poster.dylib into PosterBoard (2026-12-12).
 
@@ -295,7 +357,10 @@ def poster_inject(root, dylib=None):
     EnvironmentVariables to the process, so DYLD_INSERT_LIBRARIES loads the dylib (this port
     has no AMFI to strip it). A no-op when the dylib was not built.
     """
+    installed = os.path.join(root, 'usr/lib/libsweet-poster.dylib')
     src = dylib or os.environ.get('SWEET_POSTER_DYLIB')
+    if not src and os.path.isfile(installed):
+        src = installed
     if not src:
         here = os.path.dirname(os.path.abspath(__file__))
         for candidate in (os.path.join(here, '..', 'metal-work/pay/wallpaper/libsweet-poster.dylib'),
@@ -306,10 +371,11 @@ def poster_inject(root, dylib=None):
     if not src or not os.path.isfile(src):
         print('poster: libsweet-poster.dylib not found (build metal.yml, or pass --poster-dylib); skipped')
         return
-    dst = os.path.join(root, 'usr/lib/libsweet-poster.dylib')
+    dst = installed
     try:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copyfile(src, dst)
+        if os.path.abspath(src) != os.path.abspath(dst):
+            shutil.copyfile(src, dst)
         os.chmod(dst, 0o755)
     except OSError as ex:
         print(f'poster: cannot install {dst}: {ex}')
@@ -429,6 +495,13 @@ def apps(root):
 def main():
     args = sys.argv[1:]
     poster_dylib = None
+    payload = None
+    if '--payload' in args:
+        i = args.index('--payload')
+        if i + 1 >= len(args):
+            sys.exit(__doc__)
+        payload = args[i + 1]
+        del args[i:i + 2]
     if '--poster-dylib' in args:
         i = args.index('--poster-dylib')
         if i + 1 >= len(args):
@@ -438,6 +511,8 @@ def main():
     if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
     root = args[0]
+    if payload:
+        payload_install(root, payload)
     launchd(root)
     containers(root)
     activation(root)

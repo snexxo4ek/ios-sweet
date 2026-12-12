@@ -61,23 +61,27 @@ jobs:
           # is CoreImage.framework: CI::GLContext::init otherwise builds a zero GL table and calls
           # through it (NOTES 2026-12-12h), which is the MobileSMS/Safari/Notes/Maps crash.
           bash userland/build-gpu.sh donor out-gpu
-          mkdir -p "$METAL_WORK/pay/gpu"
-          cp -R out-gpu/. "$METAL_WORK/pay/gpu/"
-          ls -la "$METAL_WORK/pay/gpu"
+          # the loader (topaz_inject.c, inserted into backboardd) dlopens
+          # /topaz/lib/libtopaz-gl.dylib: pay/ must mirror the root, not hold a build tree
+          mkdir -p "$METAL_WORK/pay/topaz/lib"
+          cp out-gpu/libtopaz-gl.dylib out-gpu/libtopaz-inject.dylib "$METAL_WORK/pay/topaz/lib/" \
+             || cp out-gpu/*.dylib "$METAL_WORK/pay/topaz/lib/"
+          cp out-gpu/libOSMesa.8.dylib "$METAL_WORK/pay/topaz/lib/" 2>/dev/null || true
+          ls -la "$METAL_WORK/pay/topaz/lib"
 
       - name: Build wallpaper dylibs (inject_poster, inject_wallpaper)
         run: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           CLANG=$(xcrun --sdk iphoneos -f clang)
-          mkdir -p "$METAL_WORK/pay/wallpaper"
+          mkdir -p "$METAL_WORK/pay/usr/lib"
           "$CLANG" -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -dynamiclib \
             -install_name /usr/lib/libsweet-poster.dylib -framework CoreFoundation \
-            -o "$METAL_WORK/pay/wallpaper/libsweet-poster.dylib" userland/wallpaper/inject_poster.c
+            -o "$METAL_WORK/pay/usr/lib/libsweet-poster.dylib" userland/wallpaper/inject_poster.c
           "$CLANG" -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -dynamiclib \
             -install_name /usr/lib/libsweet-wallpaper.dylib -framework Foundation -framework CoreGraphics \
             -framework QuartzCore -framework UIKit \
-            -o "$METAL_WORK/pay/wallpaper/libsweet-wallpaper.dylib" userland/wallpaper/inject_wallpaper.m
-          ls -la "$METAL_WORK/pay/wallpaper"
+            -o "$METAL_WORK/pay/usr/lib/libsweet-wallpaper.dylib" userland/wallpaper/inject_wallpaper.m
+          ls -la "$METAL_WORK/pay/usr/lib"
 
       - name: Show payload
         run: |
