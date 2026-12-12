@@ -6,11 +6,13 @@
 
 **Fixed.** metal.yml now writes `pay/topaz/lib/libtopaz-gl.dylib` (+ `libtopaz-inject`, `libOSMesa`) and `pay/usr/lib/libsweet-{poster,wallpaper}.dylib`, i.e. `pay/` mirrors the root and a plain `cp -a pay/. <root>/` is right. `tools/sweet-root-tweaks.py` gained `--payload DIR`: `payload_install()` maps both layouts (`gpu/`->`topaz/lib/`, `wallpaper/`->`usr/lib/`, root-relative trees as they are) and `poster_inject()` now accepts an already installed `<root>/usr/lib/libsweet-poster.dylib` (no `--poster-dylib` needed). Tested on a fake root/payload: `topaz/lib/libtopaz-gl.dylib`, `usr/lib/libsweet-poster.dylib`, the RedwoodMetal bundle and `EnvironmentVariables = {DYLD_INSERT_LIBRARIES = /usr/lib/libsweet-poster.dylib}` in `System/Library/LaunchAngels/com.apple.PosterBoard.plist` all land.
 
-**To install the current artifact without a rebuild:**
+**And the plist was the wrong mechanism anyway.** topaz's `bbd_wrap.c` states it: "launchd does not pass DYLD_* variables from a job to a system daemon, so this stands in for the window server" -- that is why backboardd has a stand-in binary at `/usr/libexec/backboardd` that sets `DYLD_INSERT_LIBRARIES` and execs `/usr/libexec/real/backboardd`. A LaunchAngels `EnvironmentVariables` entry therefore cannot load the poster dylib. `poster_inject()` now does the same thing for PosterBoard: the real binary moves to `/Applications/PosterBoard.app/real/PosterBoard` and `usr/libexec/sweet-poster-wrap` (`userland/wallpaper/wrap.c`, built by metal.yml) takes its place, sets `DYLD_INSERT_LIBRARIES=/usr/lib/libsweet-poster.dylib` and execs the real one. Idempotent (the wrapper is not moved into `real/` on a second run).
+
+**Install (artifact from 2026-12-12j onward; it also maps the old `pay/gpu` + `pay/wallpaper` layout):**
 ```
 sudo python3 tools/sweet-root-tweaks.py /mnt/iosroot --payload <artifact>/pay
 ```
-and check on the image: `ls -l /mnt/iosroot/topaz/lib/libtopaz-gl.dylib` (new mtime), `ls -l /mnt/iosroot/usr/lib/libsweet-poster.dylib`, `plutil -p /mnt/iosroot/System/Library/LaunchAngels/com.apple.PosterBoard.plist`.
+Check on the image: `ls -l /mnt/iosroot/topaz/lib/libtopaz-gl.dylib` (new mtime), `ls -l /mnt/iosroot/usr/lib/libsweet-poster.dylib`, `ls -l /mnt/iosroot/usr/libexec/sweet-poster-wrap`, and `ls -l /mnt/iosroot/Applications/PosterBoard.app/{PosterBoard,real/PosterBoard}`. The wrapper only exists in a rebuilt artifact (the 2026-12-12 one predates it).
 
 ## >>> 2026-12-12i CoreImage EAGL nil + wallpaper dylibs: code and one-run metal.yml
 

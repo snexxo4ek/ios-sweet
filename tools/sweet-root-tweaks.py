@@ -345,63 +345,57 @@ def payload_install(root, payload):
 
 
 def poster_inject(root, dylib=None):
-    """Put libsweet-poster.dylib into PosterBoard (2026-12-12).
+    """Give PosterBoard libsweet-poster.dylib, through a wrapper (2026-12-12).
 
     PosterBoard's first poster on this product type is com.apple.MercuryPoster (a Metal 3D
-    scene) and CollectionsPoster only emits a 1x1 surface, so the home/lock wallpaper is
-    black. userland/wallpaper/inject_poster.c (ported from HakiOS, APSL-2.0) replaces Mercury
-    with CollectionsPoster showing the default wallpaper from inside PosterBoard.
+    scene) and CollectionsPoster only emits a 1x1 surface, so the wallpaper is black.
+    userland/wallpaper/inject_poster.c (HakiOS, APSL-2.0) makes PosterBoard pick
+    CollectionsPoster with the default wallpaper.
 
-    PosterBoard is an app that launchd starts from
-    System/Library/LaunchAngels/com.apple.PosterBoard.plist; launchd passes that plist's
-    EnvironmentVariables to the process, so DYLD_INSERT_LIBRARIES loads the dylib (this port
-    has no AMFI to strip it). A no-op when the dylib was not built.
+    launchd/FrontBoard do not pass DYLD_* variables from a job to a platform binary -- topaz's
+    bbd_wrap.c says so for backboardd, and that is why backboardd has a stand-in binary -- so a
+    LaunchAngels EnvironmentVariables entry does NOT load the dylib. Instead the real binary is
+    moved to /Applications/PosterBoard.app/real/PosterBoard and usr/libexec/sweet-poster-wrap
+    (built by metal.yml, userland/wallpaper/wrap.c) takes its place: it sets
+    DYLD_INSERT_LIBRARIES to the dylib and execs the real one.
     """
     installed = os.path.join(root, 'usr/lib/libsweet-poster.dylib')
     src = dylib or os.environ.get('SWEET_POSTER_DYLIB')
     if not src and os.path.isfile(installed):
         src = installed
-    if not src:
-        here = os.path.dirname(os.path.abspath(__file__))
-        for candidate in (os.path.join(here, '..', 'metal-work/pay/wallpaper/libsweet-poster.dylib'),
-                          os.path.join(here, '..', 'userland/wallpaper/libsweet-poster.dylib')):
-            if os.path.isfile(candidate):
-                src = candidate
-                break
     if not src or not os.path.isfile(src):
-        print('poster: libsweet-poster.dylib not found (build metal.yml, or pass --poster-dylib); skipped')
+        print('poster: libsweet-poster.dylib not found (build metal.yml or install the payload); skipped')
         return
-    dst = installed
     try:
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if os.path.abspath(src) != os.path.abspath(dst):
-            shutil.copyfile(src, dst)
-        os.chmod(dst, 0o755)
+        os.makedirs(os.path.dirname(installed), exist_ok=True)
+        if os.path.abspath(src) != os.path.abspath(installed):
+            shutil.copyfile(src, installed)
+        os.chmod(installed, 0o755)
     except OSError as ex:
-        print(f'poster: cannot install {dst}: {ex}')
+        print(f'poster: cannot install {installed}: {ex}')
         return
-    plist_path = os.path.join(root, 'System/Library/LaunchAngels/com.apple.PosterBoard.plist')
-    if not os.path.isfile(plist_path):
-        print(f'poster: dylib installed, but no {os.path.relpath(plist_path, root)} to inject into')
+    wrap = os.path.join(root, 'usr/libexec/sweet-poster-wrap')
+    if not os.path.isfile(wrap):
+        print('poster: dylib installed, but usr/libexec/sweet-poster-wrap is missing '
+              '(install the metal payload first); PosterBoard not wrapped')
         return
+    app = os.path.join(root, 'Applications/PosterBoard.app')
+    exe = os.path.join(app, 'PosterBoard')
+    real = os.path.join(app, 'real/PosterBoard')
     try:
-        with open(plist_path, 'rb') as f:
-            plist = plistlib.load(f)
-        env = plist.get('EnvironmentVariables')
-        if not isinstance(env, dict):
-            env = {}
-        env['DYLD_INSERT_LIBRARIES'] = '/usr/lib/libsweet-poster.dylib'
-        plist['EnvironmentVariables'] = env
-        backup = plist_path + '.orig'
-        if not os.path.exists(backup):
-            shutil.copyfile(plist_path, backup)
-        with open(plist_path, 'wb') as f:
-            plistlib.dump(plist, f)
-    except (OSError, ValueError) as ex:
-        print(f'poster: cannot edit {os.path.relpath(plist_path, root)}: {ex}')
+        if os.path.isfile(exe) and not os.path.isfile(real):
+            os.makedirs(os.path.dirname(real), exist_ok=True)
+            os.rename(exe, real)
+        if not os.path.isfile(real):
+            print('poster: no Applications/PosterBoard.app/PosterBoard to wrap; skipped')
+            return
+        shutil.copyfile(wrap, exe)
+        os.chmod(exe, 0o755)
+    except OSError as ex:
+        print(f'poster: cannot wrap PosterBoard: {ex}')
         return
-    print(f'poster: {os.path.basename(src)} -> {os.path.relpath(dst, root)} + DYLD_INSERT_LIBRARIES in '
-          f'{os.path.relpath(plist_path, root)} (Mercury -> Collections + default wallpaper, UNVERIFIED)')
+    print(f'poster: {os.path.basename(src)} -> {os.path.relpath(installed, root)}; PosterBoard wrapped '
+          f'({os.path.relpath(real, root)} is the real one) -- Mercury -> Collections + default wallpaper, UNVERIFIED')
 
 
 def apps(root):

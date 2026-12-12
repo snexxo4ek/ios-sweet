@@ -81,7 +81,12 @@ jobs:
             -install_name /usr/lib/libsweet-wallpaper.dylib -framework Foundation -framework CoreGraphics \
             -framework QuartzCore -framework UIKit \
             -o "$METAL_WORK/pay/usr/lib/libsweet-wallpaper.dylib" userland/wallpaper/inject_wallpaper.m
-          ls -la "$METAL_WORK/pay/usr/lib"
+          # launchd/FrontBoard do not pass DYLD_* to a platform binary (topaz's bbd_wrap.c says so
+          # for backboardd), so PosterBoard gets a wrapper at its own path, like backboardd does
+          mkdir -p "$METAL_WORK/pay/usr/libexec"
+          "$CLANG" -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 \
+            -o "$METAL_WORK/pay/usr/libexec/sweet-poster-wrap" userland/wallpaper/wrap.c
+          ls -la "$METAL_WORK/pay/usr/lib" "$METAL_WORK/pay/usr/libexec"
 
       - name: Show payload
         run: |
