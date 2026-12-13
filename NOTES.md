@@ -1,3 +1,10 @@
+## >>> 2026-12-13c stage 1 built: kernel 62904396 (0186), wland 0016, daily image
+
+- `xnu` 49127854559 @ `6f0f4ed` succeeded; only 0077 and dxb's own patches were skipped, so **0186 applied**. Kernel sha256 `629043962d588b43173b0112c21f436c245ec3eeca61305226593f2651ab9afd`.
+- `shim/out/shim-boot-daily.img` rebuilt from it: sha256 `7b3f6d1901a2e13e93c9e0f91aa0ff116ddba2a5288ecf89276ba32f92e1b4cc`, `RAMDISK MATCH`, `SWEET_SCALE=2 SWEET_WLAN=1 SWEET_GAMUT=srgb SWEETFB_HZ=60 SWEETIDLE=120`, `sweettouchhz=60`, no `sweetbt`, `sweetfbflip=1`; has 0183 (`edge top ...`) and 0180c (`pins after mux`).
+- `wifi` 49127930636 succeeded: `wland` 285,904 B sha256 `d5b0f01777e64b64140602b63d5bc03e328c6bda6fcbabd0c2da1ae7a99ab304` with 0016 (`0016: %s (kern.sweet_wlan_sleep=%d): poll every %d ms, scans %s`), plus netsvc/rmtfs diff. Install with `tools/install-wifi-usbnet.sh` (never `--skip-rmtfs`).
+- `metal` 49127863536 (wrapper with entitlements + GL in `pay/topaz/lib`) was still running at this entry.
+
 ## >>> 2026-12-13b stage 1: PSCI power-off/restart (0186), Siri off the side button, PosterBoard wrapper fixed
 
 **PosterBoard crashed at `___BKSHIDEvent__BUNDLE_IDENTIFIER_FOR_CURRENT_PROCESS_IS_NIL__ + 244`** (SIGTRAP, pc = lr = `0x18dd0c5ac` unslid, bt `-[BKSHIDEventDescriptor hidEventType]` <- `_BKSHIDEventRegisterEventCallbackOnRunLoop` <- `-[UIEventFetcher threadMain]`). Cause: the first wrapper moved the real binary to `PosterBoard.app/real/PosterBoard`, so the main executable was outside the .app and `CFBundleGetMainBundle()` had no Info.plist -> no bundle identifier -> BackBoardServices traps at startup, before any poster, and `CollectionsPoster` never ran (0 lines in the log). The wrapper is now a second file inside the bundle, `PosterBoard.app/sweet-wrap`, with `CFBundleExecutable = sweet-wrap`; the real binary stays at `PosterBoard.app/PosterBoard` and the wrapper execs it (wrap.c REAL path updated). The tweak also migrates a root where the old version moved the binary. Tested on a fake root.
