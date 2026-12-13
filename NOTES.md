@@ -1,3 +1,15 @@
+## >>> 2026-12-13b stage 1: PSCI power-off/restart (0186), Siri off the side button, PosterBoard wrapper fixed
+
+**PosterBoard crashed at `___BKSHIDEvent__BUNDLE_IDENTIFIER_FOR_CURRENT_PROCESS_IS_NIL__ + 244`** (SIGTRAP, pc = lr = `0x18dd0c5ac` unslid, bt `-[BKSHIDEventDescriptor hidEventType]` <- `_BKSHIDEventRegisterEventCallbackOnRunLoop` <- `-[UIEventFetcher threadMain]`). Cause: the first wrapper moved the real binary to `PosterBoard.app/real/PosterBoard`, so the main executable was outside the .app and `CFBundleGetMainBundle()` had no Info.plist -> no bundle identifier -> BackBoardServices traps at startup, before any poster, and `CollectionsPoster` never ran (0 lines in the log). The wrapper is now a second file inside the bundle, `PosterBoard.app/sweet-wrap`, with `CFBundleExecutable = sweet-wrap`; the real binary stays at `PosterBoard.app/PosterBoard` and the wrapper execs it (wrap.c REAL path updated). The tweak also migrates a root where the old version moved the binary. Tested on a fake root.
+
+**Power menu (0186).** `IOPlatformExpert::haltRestart()` had no `PE_halt_restart`, so "Shut Down"/"Restart" did nothing and `IOShutdownNotificationsTimedOut` panicked "Halt/Restart Timed Out". `SweetPlatformExpert::start()` now installs a handler that issues PSCI SYSTEM_OFF (0x84000008) / SYSTEM_RESET (0x84000009) over SMCCC (the call 0065 uses for CPU_ON) and waits with `wfe`. `check-patch.py` ok, applies on the 0016 file.
+
+**Siri off the side button.** `sweet-root-tweaks.py` sets `com.apple.assistant.support` `Assistant Enabled`/`Siri Enabled`/`Dictation Enabled` false and SpringBoard `SBAssistantEnabled`/`SBAssistantActivationVoice`/`SBAssistantActivationHardwareButton` false (UNVERIFIED names; unknown keys are inert). With Siri off the long press reaches the power menu.
+
+**Display-off / pocket heat.** 0176 already drops both CPU clusters to 300 MHz and the GPU to the lowest DCVS level on display off; the remaining heat with the screen off is wland's 1 kHz poll, which 0016 quiets (20 ms, no scans) once built and installed. The forced modem reset at wland start the user asked for is **not** in this commit: the wland sources (`phone/wifi/`) are not in the repo or on this host, so a patch against the modem-boot code cannot be written here; it needs the donor checkout.
+
+**Log check.** `logs/boot_log.txt` (epoch 1797151241, the rebuilt daily image) has **no** `MobileSMS`/`Maps`/`MobileSafari` crashes and no `CoreImage asks` line (userland stderr is not in the ring); `Notes` launching is the positive sign. The only crash family is PosterBoard's BKS trap above (16x).
+
 ## >>> 2026-12-13 stage 1: the newest image ran an old kernel (no 0183); wrapper needs the platform entitlement
 
 **Touch.** `logs/boot_apple_fade.txt` (`sweetepoch=1797146273`, the newest image) prints

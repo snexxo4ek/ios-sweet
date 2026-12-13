@@ -345,19 +345,21 @@ def payload_install(root, payload):
 
 
 def poster_inject(root, dylib=None):
-    """Give PosterBoard libsweet-poster.dylib, through a wrapper (2026-12-12).
+    """Give PosterBoard libsweet-poster.dylib, through a wrapper (2026-12-12/13).
 
     PosterBoard's first poster on this product type is com.apple.MercuryPoster (a Metal 3D
     scene) and CollectionsPoster only emits a 1x1 surface, so the wallpaper is black.
     userland/wallpaper/inject_poster.c (HakiOS, APSL-2.0) makes PosterBoard pick
     CollectionsPoster with the default wallpaper.
 
-    launchd/FrontBoard do not pass DYLD_* variables from a job to a platform binary -- topaz's
-    bbd_wrap.c says so for backboardd, and that is why backboardd has a stand-in binary -- so a
-    LaunchAngels EnvironmentVariables entry does NOT load the dylib. Instead the real binary is
-    moved to /Applications/PosterBoard.app/real/PosterBoard and usr/libexec/sweet-poster-wrap
-    (built by metal.yml, userland/wallpaper/wrap.c) takes its place: it sets
-    DYLD_INSERT_LIBRARIES to the dylib and execs the real one.
+    launchd/FrontBoard do not pass DYLD_* variables from a job to a platform binary (topaz's
+    bbd_wrap.c says so for backboardd), so a LaunchAngels EnvironmentVariables entry does NOT
+    load the dylib. The first version moved the real binary to real/PosterBoard and put the
+    wrapper at the app's executable path; BackBoardServices then trapped in
+    ___BKSHIDEvent__BUNDLE_IDENTIFIER_FOR_CURRENT_PROCESS_IS_NIL__ because the main executable
+    was no longer inside the .app (SIGTRAP, before any poster). Now the wrapper is a second
+    file inside the bundle, PosterBoard.app/sweet-wrap, and Info.plist's CFBundleExecutable
+    points at it; the real binary stays at PosterBoard.app/PosterBoard and the wrapper execs it.
     """
     installed = os.path.join(root, 'usr/lib/libsweet-poster.dylib')
     src = dylib or os.environ.get('SWEET_POSTER_DYLIB')
@@ -380,22 +382,38 @@ def poster_inject(root, dylib=None):
               '(install the metal payload first); PosterBoard not wrapped')
         return
     app = os.path.join(root, 'Applications/PosterBoard.app')
-    exe = os.path.join(app, 'PosterBoard')
-    real = os.path.join(app, 'real/PosterBoard')
+    real = os.path.join(app, 'PosterBoard')
+    moved = os.path.join(app, 'real/PosterBoard')
+    exe = os.path.join(app, 'sweet-wrap')
+    plist_path = os.path.join(app, 'Info.plist')
     try:
-        if os.path.isfile(exe) and not os.path.isfile(real):
-            os.makedirs(os.path.dirname(real), exist_ok=True)
-            os.rename(exe, real)
+        # undo what the first version did
+        if not os.path.isfile(real) and os.path.isfile(moved):
+            os.rename(moved, real)
+            try:
+                os.rmdir(os.path.join(app, 'real'))
+            except OSError:
+                pass
         if not os.path.isfile(real):
             print('poster: no Applications/PosterBoard.app/PosterBoard to wrap; skipped')
             return
         shutil.copyfile(wrap, exe)
         os.chmod(exe, 0o755)
-    except OSError as ex:
+        with open(plist_path, 'rb') as f:
+            info = plistlib.load(f)
+        if info.get('CFBundleExecutable') != 'sweet-wrap':
+            backup = plist_path + '.orig'
+            if not os.path.exists(backup):
+                shutil.copyfile(plist_path, backup)
+            info['CFBundleExecutable'] = 'sweet-wrap'
+            with open(plist_path, 'wb') as f:
+                plistlib.dump(info, f)
+    except (OSError, ValueError) as ex:
         print(f'poster: cannot wrap PosterBoard: {ex}')
         return
-    print(f'poster: {os.path.basename(src)} -> {os.path.relpath(installed, root)}; PosterBoard wrapped '
-          f'({os.path.relpath(real, root)} is the real one) -- Mercury -> Collections + default wallpaper, UNVERIFIED')
+    print(f'poster: {os.path.basename(src)} -> {os.path.relpath(installed, root)}; PosterBoard.app/sweet-wrap '
+          f'is the entry point (CFBundleExecutable), real binary at {os.path.relpath(real, root)} -- '
+          'Mercury -> Collections + default wallpaper, UNVERIFIED')
 
 
 def apps(root):
@@ -521,6 +539,22 @@ def main():
         'BKNoWatchdogs': True,
         'FBLaunchWatchdogExceptions': {'com.apple.purplebuddy': 100.0},
         'MCForceShowCloudConfigurationUI': False})
+    # --- 2026-12-13: the side button, and the power menu ---------------------
+    # On iOS 16 a long press on the side button starts Siri; the power menu is side+volume. Siri
+    # cannot work on this port (no Apple ID, no assistant backend), so the press only got in the
+    # way. These are the documented preference gates (com.apple.assistant.support's
+    # "Assistant Enabled" and SpringBoard's SBAssistant* keys); with Siri off the same press
+    # reaches the system's power menu ("Shut Down"/"Restart"), which 0186 now answers with PSCI.
+    # UNVERIFIED key names: unknown keys are inert, and a key that does not exist here changes
+    # nothing.
+    merge_pref(root, 'com.apple.assistant.support', {
+        'Assistant Enabled': False,
+        'Siri Enabled': False,
+        'Dictation Enabled': False})
+    merge_pref(root, 'com.apple.springboard', {
+        'SBAssistantEnabled': False,
+        'SBAssistantActivationVoice': False,
+        'SBAssistantActivationHardwareButton': False})
     # --- Faster UI + less blur (UNVERIFIED keys) ---------------------------
     # Goal: stop heavy blur shaders on app open + home. On iOS the single
     # documented user switch is Accessibility Reduce Transparency; SpringBoard

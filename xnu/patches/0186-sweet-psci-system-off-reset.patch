@@ -1,0 +1,65 @@
+From: HakiOS
+Subject: [PATCH 0186] sweet platform expert: PSCI SYSTEM_OFF / SYSTEM_RESET for the iOS power menu
+
+IOPlatformExpert::haltRestart() had no PE_halt_restart on sweet, so the power menu's "Shut Down"
+and "Restart" did nothing and IOShutdownNotificationsTimedOut() panicked "Halt/Restart Timed Out"
+(IOPlatformExpert.cpp:884) 30 s later. The platform expert now installs a handler that issues
+PSCI SYSTEM_OFF (0x84000008) or SYSTEM_RESET (0x84000009) over SMCCC -- the same call 0065 uses
+for CPU_ON -- and waits: the CPU never comes back. kPEPanicRestartCPU maps to a reset as well;
+kPEHaltCPU is also what the (unused here) hibernation path passes, and a power-off there is the
+same answer the hardware gives.
+
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 15f81b2..d26fc5c 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -10,6 +10,41 @@
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
+ 
++/*
++ * 0186: the power menu's "Shut Down" and "Restart" reach IOPlatformExpert::haltRestart, which
++ * had no PE_halt_restart on sweet: nothing happened and IOShutdownNotificationsTimedOut panicked
++ * "Halt/Restart Timed Out" 30 s later. PSCI SYSTEM_OFF (0x84000008) and SYSTEM_RESET
++ * (0x84000009) over SMCCC, the same call 0065 uses for CPU_ON; the CPU never comes back.
++ */
++static int32_t
++sweet_psci_system(uint64_t function)
++{
++	register uint64_t x0 __asm__("x0") = function;
++
++	__asm__ volatile("smc #0" : "+r"(x0) : :
++	    "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
++
++static int
++sweet_halt_restart(unsigned int type)
++{
++	switch (type) {
++	case kPERestartCPU:
++	case kPEPanicRestartCPU:
++		sweet_psci_system(0x84000009ULL);       /* PSCI_SYSTEM_RESET */
++		break;
++	case kPEHaltCPU:
++	default:
++		sweet_psci_system(0x84000008ULL);       /* PSCI_SYSTEM_OFF */
++		break;
++	}
++	for (;;) {
++		__asm__ volatile("wfe");
++	}
++}
++
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+ 
+@@ -31,6 +66,7 @@ SweetPlatformExpert::start(IOService *provider)
+ 	if (!IODTPlatformExpert::start(provider)) {
+ 		return false;
+ 	}
++	PE_halt_restart = sweet_halt_restart;   /* 0186: the power menu's Shut Down / Restart */
+ 	registerService();
+ 	IOLog("SWEET: platform expert registered\n");
+ 	return true;
