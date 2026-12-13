@@ -86,6 +86,11 @@ jobs:
           mkdir -p "$METAL_WORK/pay/usr/libexec"
           "$CLANG" -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 \
             -o "$METAL_WORK/pay/usr/libexec/sweet-poster-wrap" userland/wallpaper/wrap.c
+          # AMFI panics ("unexpected exec of non-platform binary") on an unsigned stand-in at an
+          # app path: sign it with the platform flag (userland/wallpaper/platform.entitlements)
+          codesign -f -s - --entitlements userland/wallpaper/platform.entitlements \
+            --generate-entitlement-der "$METAL_WORK/pay/usr/libexec/sweet-poster-wrap"
+          codesign -d --entitlements - "$METAL_WORK/pay/usr/libexec/sweet-poster-wrap" || true
           ls -la "$METAL_WORK/pay/usr/lib" "$METAL_WORK/pay/usr/libexec"
 
       - name: Show payload

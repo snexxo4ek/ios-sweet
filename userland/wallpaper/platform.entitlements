@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  sweet-poster-wrap stands at /Applications/PosterBoard.app/PosterBoard, a platform path, and
+	  execs /Applications/PosterBoard.app/real/PosterBoard. AMFI panics with "unexpected exec of
+	  non-platform binary" for an unsigned/ad-hoc binary there, so the wrapper is signed with the
+	  platform flag (the same idea as the backboardd stand-in, which sits at /usr/libexec).
+	-->
+	<key>platform-application</key>
+	<true/>
+	<key>com.apple.private.security.no-container</key>
+	<true/>
+</dict>
+</plist>
