@@ -319,7 +319,7 @@ def payload_install(root, payload):
             if not os.path.isfile(f):
                 continue
             try:
-                shutil.copyfile(f, os.path.join(dst, name))
+                shutil.copy2(f, os.path.join(dst, name))   # keeps the mode: a dylib, not 0644
                 os.chmod(os.path.join(dst, name), 0o755)
                 copied += 1
             except OSError as ex:
@@ -335,7 +335,8 @@ def payload_install(root, payload):
             os.makedirs(dst_dir, exist_ok=True)
             for name in files:
                 try:
-                    shutil.copyfile(os.path.join(d, name), os.path.join(dst_dir, name))
+                    # copy2, not copyfile: the Metal bundle and metaltest must stay executable
+                    shutil.copy2(os.path.join(d, name), os.path.join(dst_dir, name))
                     copied += 1
                 except OSError as ex:
                     print(f'payload: cannot install {os.path.join(d, name)}: {ex}')

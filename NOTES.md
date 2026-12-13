@@ -3,7 +3,8 @@
 - `xnu` 49127854559 @ `6f0f4ed` succeeded; only 0077 and dxb's own patches were skipped, so **0186 applied**. Kernel sha256 `629043962d588b43173b0112c21f436c245ec3eeca61305226593f2651ab9afd`.
 - `shim/out/shim-boot-daily.img` rebuilt from it: sha256 `7b3f6d1901a2e13e93c9e0f91aa0ff116ddba2a5288ecf89276ba32f92e1b4cc`, `RAMDISK MATCH`, `SWEET_SCALE=2 SWEET_WLAN=1 SWEET_GAMUT=srgb SWEETFB_HZ=60 SWEETIDLE=120`, `sweettouchhz=60`, no `sweetbt`, `sweetfbflip=1`; has 0183 (`edge top ...`) and 0180c (`pins after mux`).
 - `wifi` 49127930636 succeeded: `wland` 285,904 B sha256 `d5b0f01777e64b64140602b63d5bc03e328c6bda6fcbabd0c2da1ae7a99ab304` with 0016 (`0016: %s (kern.sweet_wlan_sleep=%d): poll every %d ms, scans %s`), plus netsvc/rmtfs diff. Install with `tools/install-wifi-usbnet.sh` (never `--skip-rmtfs`).
-- `metal` 49127863536 (wrapper with entitlements + GL in `pay/topaz/lib`) was still running at this entry.
+- `metal` 49127863536 succeeded too. The artifact root is `pay/`'s content: `topaz/lib/libtopaz-gl.dylib` sha256 `131933ca…915e` (has `CoreImage asks for an EAGLContext` and the `CoreImage.framework` check), `usr/lib/libsweet-poster.dylib` `650f80cb…b003`, `usr/lib/libsweet-wallpaper.dylib` `28b08b68…1d86`, `usr/libexec/sweet-poster-wrap` `a1dd801e…d298` (CI printed `platform-application [Bool] true`), plus `System/Library/Extensions/RedwoodMetal.bundle` and `redwood/`.
+- `payload_install()` used `shutil.copyfile`, which drops the mode (the Metal bundle and the wrapper came out 0644); it now uses `copy2` and the mapped dylibs get 0755. Verified on a fake root with the real artifact: 14 files, `topaz/lib/libtopaz-gl.dylib`, `usr/lib/*.dylib`, `usr/libexec/sweet-poster-wrap`, `RedwoodMetal.bundle/RedwoodMetal` all 0755, and `PosterBoard.app/{sweet-wrap,PosterBoard}` with `CFBundleExecutable = sweet-wrap`.
 
 ## >>> 2026-12-13b stage 1: PSCI power-off/restart (0186), Siri off the side button, PosterBoard wrapper fixed
 
