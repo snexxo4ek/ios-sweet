@@ -1,3 +1,13 @@
+## >>> 2026-12-13d the 20:31 boot ran an old kernel again; PosterBoard still on the old wrapper; wland 0017 (modem cold reset)
+
+**Kernel.** `logs/boot_log.txt` (`sweetepoch=1797182192`) and `logs/wland_4mb.log` agree that this image was built from an old `xnu/out`: wland prints `0016: no kern.sweet_wlan_sleep (xnu 0182 not in this kernel): never quiet`. So 0182/0186 were not in that boot (the user had already seen this). Rebuilt from the CI artifact `62904396…` (run 49127854559, which has 0182 + 0183 + 0186): `shim/out/shim-boot-daily.img` sha256 `dd1e0a1455f8a5ea65afa90f8142d53c8eb85aeb86c4538687126ac26f56d0b7`, `SWEET_SCALE=2 SWEET_WLAN=1 SWEET_GAMUT=srgb SWEETIDLE=60`, `sweettouchhz=60`, no `sweetbt`, `sweetfbflip=1`.
+
+**PosterBoard is still on the first wrapper.** The log's 16 `CRASH PosterBoard sig 5` are the same `___BKSHIDEvent__BUNDLE_IDENTIFIER_FOR_CURRENT_PROCESS_IS_NIL__ + 244` (`0x1c1cac5ac - 0x33fa0000 = 0x18dd0c5ac`), i.e. the executable is still outside the .app: the root kept the old `real/PosterBoard` layout (the artifact's new wrapper has `REAL=/Applications/PosterBoard.app/PosterBoard`, verified with `strings`). Running the current `tools/sweet-root-tweaks.py --payload` is what migrates it (moves `real/PosterBoard` back, installs `PosterBoard.app/sweet-wrap`, sets `CFBundleExecutable`); a plain `cp -a pay/.` does not.
+
+**MobileSMS/Maps.** No `MobileSMS`/`Maps`/`MobileSafari` crash in this log (only `exec MobilePhone`); `CoreImage asks` is userland stderr and cannot appear in the ring. Nothing to symbolize from this boot.
+
+**wland: modem ERR-FATAL after the EFS read.** Fresh `logs/wland_4mb.log`: `boot: modem ready after 000 ms` (the modem was already running after the hot reboot), glink/QRTR up, rmtfs opens modem_fs1/2/fsg, `rmtfs: alloc 3145728`, `rmtfs: read modemst1.img sectors 1+1`, then `smp2p: modem state 7 ERR-FATAL` and 0014's watchdog. `userspace/wifi/wland-4mb/0017-sweet-modem-cold-reset.patch` adds PAS_SHUTDOWN (`scm(6,1,PAS_MODEM)`, the existing `wland shutdown`) before `scm(1, init image)` and waits up to 2 s for the SMP2P ready bit to clear, so a hot reboot no longer inherits a running modem. Applies on the donor (`Yofuness/ios-sunfish@f09fdb58`); `wifi.yml` copies it after 0016.
+
 ## >>> 2026-12-13c stage 1 built: kernel 62904396 (0186), wland 0016, daily image
 
 - `xnu` 49127854559 @ `6f0f4ed` succeeded; only 0077 and dxb's own patches were skipped, so **0186 applied**. Kernel sha256 `629043962d588b43173b0112c21f436c245ec3eeca61305226593f2651ab9afd`.

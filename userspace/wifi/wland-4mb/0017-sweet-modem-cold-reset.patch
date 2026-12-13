@@ -1,0 +1,47 @@
+From: HakiOS
+Subject: [PATCH 0017] wland: shut the modem down before boot_modem(), so a hot reboot does not inherit a running one
+
+After a hot reboot (no full power cycle) the modem is still running and its SMP2P "slave-kernel"
+entry still says ready, so `init image` + `auth and reset` do not really restart it: the boot log
+says `boot: modem ready after 000 ms`, the modem starts asking for its EFS before it has finished
+coming up, and the first rmtfs read kills it:
+
+    rmtfs: read modemst1.img sectors 1+1
+    smp2p: modem state 7 ERR-FATAL ready handover
+    0014: Wi-Fi radio not up within 30000 ms (ERR-FATAL); deep sleep sleep(60)
+
+(2026-12-13 logs/wland_4mb.log). PAS_SHUTDOWN (SCM 6/1, the `wland shutdown` subcommand) is now
+issued before the image is initialised, and boot waits up to 2 s for the entry's ready bit to
+clear. A modem that was not running simply answers the shutdown with an error, which is logged
+and ignored.
+
+diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
+index 8067400..8f959a5 100644
+--- a/phone/wifi/wland.c
++++ b/phone/wifi/wland.c
+@@ -465,6 +465,25 @@ static int boot_modem(void)
+ 	if (!meta_pa)
+ 		return -1;
+ 	pm_wr(meta_pa, meta, meta_len);
++	/*
++	 * 0017: after a hot reboot the modem is still running (PAS and the SMP2P "slave-kernel"
++	 * entry still say ready), `init image` + `auth and reset` do not restart it, the boot
++	 * reports "modem ready after 000 ms", and the first EFS read dies with state 7
++	 * ERR-FATAL. Shut it down first and wait for the ready bit to clear.
++	 */
++	{
++		uint64_t sr1 = 0;
++		int64_t src = scm(6, 1, PAS_MODEM, 0, 0, &sr1);       /* PAS_SHUTDOWN */
++		printf("boot: modem shutdown before boot -> %lld/%llx\n", (long long)src, (unsigned long long)sr1);
++		for (int t = 0; t < 20; t++) {
++			uint32_t v = 0;
++			smp2p_service();
++			if (smp2p_in_value("slave-kernel", &v) != 0 || (v & 2) == 0) {
++				break;
++			}
++			usleep(100000);
++		}
++	}
+ 	uint64_t r1 = 0;
+ 	int64_t rc = scm(1, 2 | (2u << 6), PAS_MODEM, meta_pa, 0, &r1);
+ 	printf("boot: init image (%zu bytes metadata at %llx) -> %lld/%llx\n", meta_len, (unsigned long long)meta_pa,
