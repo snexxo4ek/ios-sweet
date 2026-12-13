@@ -1,3 +1,28 @@
+## >>> 2026-12-13e the 23:06 boot: the framebuffer workloop died in the display-off fade; shutdown hangs
+
+**`logs/boot_log.txt` (epoch 1797185584, 8418 lines) is one boot, and it is the black one.** HFS is
+fine (`hfs: mounted iOSRoot on device b(1, 0)` :246), the GPU comes up (`GPU ALIVE UNDER XNU` :409,
+selftest :415, `Adreno 618 handed to RedwoodGPU` :417), SpringBoard opens AppleCLCD and the fb
+(:1262 `SWEET FB: display on`). But **every one of the 499 `SWEET FPS` lines has `0 presents`**, and
+the vsync timer goes from 16-17 ms to **0 ms at :1504 and never comes back**: no `SWEET FLIP: on`
+(0170 never ran), no `SWEET FB: fade done`, no `SWEET POWER: display off` (0176/0179 never got to
+the last step). The display-off request is SpringBoard's boot-time `open IOPMrootDomain` (:1426,
+the 12th off of the 0181 analysis); 0179's fade runs `fadeStep()` -> `copy()` from inside the vsync
+timer callback, and `copy()` (0111) dispatches bands to the copy threads and sleeps on `fCopyBusy`.
+The workloop thread never returns, so the timer never re-arms and nothing is presented again: a
+black screen with the system otherwise alive. That is the 2026-12-13 second boot.
+
+**Shut Down spinner.** The same fade runs when the power menu asks the display off, so the freeze
+can precede `PE_halt_restart`: the system never reaches 0186 at all. And if it does, 0186 waits
+without checking what PSCI answered. `0187-sweet-halt-restart-log.patch` logs `SWEET: PSCI
+SYSTEM_OFF -> N` before the wait, follows a refused SYSTEM_OFF with SYSTEM_RESET (a reset beats a
+hang) and says every 5 s that it is still alive, so the next log names the side that failed.
+
+**Wi-Fi.** No fresh `wland.log` was captured (logs/wland_4mb.log is the 20:39 boot,
+`boot 1797182192`), so whether 0017's `boot: modem shutdown before boot` ran is unknown. In the
+23:06 boot the radio did not come up either (`flame wlan: /dev/wlan ready` :241, `exec wland` :727,
+no `flame wlan: the radio is up`).
+
 ## >>> 2026-12-13d the 20:31 boot ran an old kernel again; PosterBoard still on the old wrapper; wland 0017 (modem cold reset)
 
 **Kernel.** `logs/boot_log.txt` (`sweetepoch=1797182192`) and `logs/wland_4mb.log` agree that this image was built from an old `xnu/out`: wland prints `0016: no kern.sweet_wlan_sleep (xnu 0182 not in this kernel): never quiet`. So 0182/0186 were not in that boot (the user had already seen this). Rebuilt from the CI artifact `62904396…` (run 49127854559, which has 0182 + 0183 + 0186): `shim/out/shim-boot-daily.img` sha256 `dd1e0a1455f8a5ea65afa90f8142d53c8eb85aeb86c4538687126ac26f56d0b7`, `SWEET_SCALE=2 SWEET_WLAN=1 SWEET_GAMUT=srgb SWEETIDLE=60`, `sweettouchhz=60`, no `sweetbt`, `sweetfbflip=1`.

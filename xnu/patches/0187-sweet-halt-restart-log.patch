@@ -1,0 +1,49 @@
+From: HakiOS
+Subject: [PATCH 0187] sweet platform expert: log what PSCI answered before waiting on shutdown
+
+0186 issued PSCI SYSTEM_OFF/SYSTEM_RESET and then waited without looking at the answer. The
+2026-12-13 Shut Down hung on the spinner and only a forced reset got out; whether PSCI refused
+the call or was never reached cannot be told from that log because nothing was printed.
+
+Now the answer is logged before the wait, a refused SYSTEM_OFF is followed by SYSTEM_RESET (a
+reset beats a hang), and the wait says once every 5 s that it is still alive -- so the next log
+names the failing side: no SWEET line at all = the shutdown never reached the platform expert;
+"SYSTEM_OFF -> -1" = the firmware refused it.
+
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index d26fc5c..a805ed3 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -30,18 +30,21 @@ sweet_psci_system(uint64_t function)
+ static int
+ sweet_halt_restart(unsigned int type)
+ {
+-	switch (type) {
+-	case kPERestartCPU:
+-	case kPEPanicRestartCPU:
+-		sweet_psci_system(0x84000009ULL);       /* PSCI_SYSTEM_RESET */
+-		break;
+-	case kPEHaltCPU:
+-	default:
+-		sweet_psci_system(0x84000008ULL);       /* PSCI_SYSTEM_OFF */
+-		break;
++	/* 0187: say what PSCI answered before waiting. A refused SYSTEM_OFF used to hang silently:
++	 * the power menu's spinner stayed up and only a forced reset got out. */
++	const bool restart = type == kPERestartCPU || type == kPEPanicRestartCPU;
++	int32_t rc = sweet_psci_system(restart ? 0x84000009ULL : 0x84000008ULL);
++
++	IOLog("SWEET: PSCI %s -> %d\n", restart ? "SYSTEM_RESET" : "SYSTEM_OFF", (int)rc);
++	if (rc != 0 && !restart) {
++		rc = sweet_psci_system(0x84000009ULL);  /* off was refused: a reset beats a hang */
++		IOLog("SWEET: PSCI SYSTEM_RESET after the refused SYSTEM_OFF -> %d\n", (int)rc);
+ 	}
+-	for (;;) {
+-		__asm__ volatile("wfe");
++	for (unsigned i = 0;; i++) {
++		if ((i % 5000u) == 0) {
++			IOLog("SWEET: still alive %u s after PSCI; the platform did not power off\n", i / 1000u);
++		}
++		delay(1000);                            /* 1 ms: the log says it is stuck, cheaply */
+ 	}
+ }
+ 
