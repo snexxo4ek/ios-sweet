@@ -22,7 +22,7 @@ on:
         default: false
       runner:
         description: GitHub runner label (macos-14 images retired 2026-11-02; macos-15 built and booted kernel 0177)
-        default: macos-15
+        default: macos-15-intel
       run_tests:
         description: Run portable Adreno regression tests
         type: boolean
@@ -53,7 +53,7 @@ jobs:
     # macos-14 shipped Xcode 15.x (iig matching the xnu-8796 IORPC ABI) but its
     # images were retired on 2026-11-02. macos-15 (oldest Xcode 16.0, picked
     # below) built kernel 0177 (run 41322973942), which booted and ran normally.
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-runner' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
