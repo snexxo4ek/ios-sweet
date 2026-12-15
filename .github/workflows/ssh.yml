@@ -9,7 +9,7 @@ on:
     paths: [userspace/ssh/**, .github/workflows/ssh.yml]
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     env:
       DROPBEAR: dropbear-2024.86

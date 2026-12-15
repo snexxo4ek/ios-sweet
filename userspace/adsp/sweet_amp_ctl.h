@@ -9,7 +9,10 @@
 #include <sys/ioctl.h>
 #endif
 #define SWEET_AMP_DEVICE "/dev/sweet-amp"
-#define SWEET_AMP_PROFILE_MAX 64u
+/* AW2032: 4-byte (register LE16, value LE16) profile records, at most 64.
+ * FS1815 (sweet_k6a): 4-byte .fsm reg_unit records (addr:8,pos:4,len:4,value:16,
+ * little endian) from tools/fsm2sweet.py; the common + scene tables need 256. */
+#define SWEET_AMP_PROFILE_MAX 256u
 struct sweet_amp_profile {uint32_t channel,count;uint8_t records[SWEET_AMP_PROFILE_MAX*4];};
 struct sweet_amp_start {uint32_t channels,attenuation_eighth_db;};
 struct sweet_amp_status {uint32_t prepared,active,expired,bus_dead;uint32_t sysst[2];};

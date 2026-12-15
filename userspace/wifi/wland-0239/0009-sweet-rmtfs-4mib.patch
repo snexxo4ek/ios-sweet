@@ -1,0 +1,31 @@
+diff --git a/phone/wifi/rmtfs.c b/phone/wifi/rmtfs.c
+index c976743..1212290 100644
+--- a/phone/wifi/rmtfs.c
++++ b/phone/wifi/rmtfs.c
+@@ -2,7 +2,7 @@
+  * rmtfs: the modem's EFS lives in the modemst1/modemst2/fsg/fsc partitions,
+  * which the modem reaches through this QMI service (14) on the apps side
+  * (protocol as github.com/andersson/rmtfs; memory set up as the downstream
+- * msm_sharedmem rmtfs client: 2 MB, guarded by 4K at both ends, shared with
++ * msm_sharedmem rmtfs client: 4 MB, guarded by 4K at both ends, shared with
+  * the modem's VM by hyp_assign). The partitions are files on the phone.
+  */
+ #include <errno.h>
+@@ -20,7 +20,7 @@
+ 
+ #define RMTFS_DIR	"/var/local/fw/rmtfs"
+ #define RMTFS_PA	0xE1000000ull	/* below 4 GB: see rmtfs_init */
+-#define BUF_SIZE	0x200000u
++#define BUF_SIZE	0x400000u
+ #define SECTOR		512
+ 
+ enum { RMTFS_OPEN = 1, RMTFS_CLOSE, RMTFS_RW_IOVEC, RMTFS_ALLOC_BUFF, RMTFS_GET_DEV_ERROR, RMTFS_FORCE_SYNC_IND };
+@@ -47,7 +47,7 @@ int rmtfs_init(void)
+ 		}
+ 	}
+ 	/*
+-	 * One buffer per phone boot, kept across modem restarts: a fresh 2 MB hyp_assign after
++	 * One buffer per phone boot, kept across modem restarts: a fresh 4 MB hyp_assign after
+ 	 * every restart (the old ones never handed back) ends with an SMC that never returns.
+ 	 */
+ 	struct timeval bt;

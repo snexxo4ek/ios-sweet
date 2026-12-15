@@ -1,0 +1,180 @@
+# sweet_k6a (Redmi Note 12 Pro 4G, SM7150): GT9896 VTOUCH is powered by PM6150L
+# L7C (ldoc7), not L11C (ldoc11), and the IC reports the stock DTB sensor space
+# (goodix,panel-max-x 0x21bf = 8640, panel-max-y 0x4aff = 19199) rather than
+# 1080x2400 pixels, so the 0060/0063 `px > 1079 || py > 2399` reject discards
+# almost every real touch. Generated as a plain git diff against the tree
+# produced by applying 0001..0248 in order; `git apply` takes it without fuzz.
+#
+# - sweet_touch.c: vote ldoc7 (3000..3300 mV, 3200 mV) and log L7C; reject a
+#   point outside 0..8639 / 0..19198 by skipping that point (rate-limited log)
+#   and scale valid points to 1080x2400. Checksum/ack/pen/duplicate handling and
+#   the single-read GESTURE-mode protocol are unchanged.
+# - sweet_rpmh.c: sweet_rpmh_vreg_enable accepts ldoc7 only, 3000..3300 mV.
+#   The ldoc11 WCN3990/modem votes in sweet_rpmh_bcm_vote are untouched.
+# - SweetHID.cpp: named panel constants for the clamp and asymmetric edge bands
+#   (132 px status bar, 60 px home, 58 px sides) instead of one 48 px band.
+#
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 4e185a3..8c871a6 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -1,5 +1,5 @@
+ /*
+- * SWEET PM6150L L11C bring-up; see report.md for DT and source evidence.
++ * SWEET PM6150L L7C bring-up; see report.md for DT and source evidence.
+  * Sole XNU apps-DRV owner, called from thread context with deep idle disabled.
+  * No sleep/wake programming, SPMI writes, GIC handler, or timeout recovery.
+  */
+@@ -478,8 +478,8 @@ int
+ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ {
+ 	/* Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources. */
+-	if (!res || strcmp(res, "ldoc11") || mv < 2950 || mv > 3400) {
+-		printf("SWEET RPMH: expected ldoc11 and 2950..3400 mV\n");
++	if (!res || strcmp(res, "ldoc7") || mv < 3000 || mv > 3300) {
++		printf("SWEET RPMH: expected ldoc7 and 3000..3300 mV\n");
+ 		return EINVAL;
+ 	}
+ 	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 7b071aa..8ec74ee 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1,7 +1,7 @@
+ /*
+  * SWEET SE7 FIFO I2C / GT9896 Yellowstone / Focaltech 54:52 bring-up.
+  * Call once after the scheduler is running; all work runs on one thread.
+- * Requires ABL-loaded GENI I2C firmware; votes L11C through sweet_rpmh.c.
++ * Requires ABL-loaded GENI I2C firmware; votes L7C through sweet_rpmh.c.
+  * No firmware/config upload or direct PMIC writes. Only IC data write:
+  * zero to GT9896's event status after reading a report. See touch2/report.md.
+  */
+@@ -40,6 +40,14 @@ void sweet_touch_init(void);
+ #define GOODIX_EVENT_REG 0x4180u
+ #define GOODIX_HEAD_LEN  8u
+ #define GOODIX_POINT_LEN 8u
++/* sweet_k6a stock DTB (fragment@89 gt9896@5d): goodix,panel-max-x 0x21bf (8640),
++ * goodix,panel-max-y 0x4aff (19199), physical panel 1080x2400. The IC reports the
++ * declared sensor space, so every valid point is scaled; pixel-range values in
++ * that space (x < 8640, y < 19199) are not passed through unscaled. */
++#define GOODIX_SENSOR_MAX_X 8640u
++#define GOODIX_SENSOR_MAX_Y 19199u
++#define GOODIX_PANEL_MAX_X  1080u
++#define GOODIX_PANEL_MAX_Y  2400u
+ 
+ #define SE_STATUS       0x040u
+ #define SE_MCLK         0x048u
+@@ -368,6 +376,15 @@ touch_checksum(const uint8_t *buf, unsigned len)
+ 	return (sum & 0xffffu) == touch_be16(buf + len - 2);
+ }
+ 
++static void
++touch_range_reject(unsigned px, unsigned py)
++{
++	static unsigned rejected;
++	if ((rejected++ % 32u) == 0u) {
++		printf("SWEET TOUCH: point %u,%u outside the sensor range; skipped\n", px, py);
++	}
++}
++
+ static void
+ touch_report(uint32_t mask, const int *x, const int *y)
+ {
+@@ -431,10 +448,22 @@ touch_goodix(void)
+ 		unsigned px = touch_be16(p + 2), py = touch_be16(p + 4);
+ 		/* Low nibble 1/3 denotes pen data in the vendor parser. */
+ 		if ((p[0] & 15u) == 1u || (p[0] & 15u) == 3u || id >= TOUCH_MAX ||
+-		    (mask & (1u << id)) || px > 1079 || py > 2399) {
++		    (mask & (1u << id))) {
+ 			(void)touch_goodix_ack();
+ 			return EIO;
+ 		}
++		/*
++		 * sweet_k6a GT9896 reports the DTS sensor space (panel-max 8640x19199),
++		 * not RGB pixels. Reject a point outside the chip's declared range and
++		 * skip only that point: one bad edge point must not drop the whole
++		 * multi-touch frame or leave other contacts stale.
++		 */
++		if (px > GOODIX_SENSOR_MAX_X - 1u || py > GOODIX_SENSOR_MAX_Y - 1u) {
++			touch_range_reject(px, py);
++			continue;
++		}
++		px = (unsigned)(((uint64_t)px * GOODIX_PANEL_MAX_X) / GOODIX_SENSOR_MAX_X);
++		py = (unsigned)(((uint64_t)py * GOODIX_PANEL_MAX_Y) / GOODIX_SENSOR_MAX_Y);
+ 		mask |= 1u << id;
+ 		x[id] = (int)px;
+ 		y[id] = (int)py;
+@@ -606,15 +635,15 @@ touch_thread(void *arg, wait_result_t result)
+ 	if (!touch_clocks() || !touch_se_init()) {
+ 		goto out;
+ 	}
+-	printf("SWEET TOUCH: TLMM reset=%#x irq=%#x vdd90=%#x; voting L11C through RPMh\n",
++	printf("SWEET TOUCH: TLMM reset=%#x irq=%#x vdd90=%#x; voting L7C through RPMh\n",
+ 	    touch_rd(st.gpio, TOUCH_GPIO_IO(8)), touch_rd(st.gpio, TOUCH_GPIO_IO(9)),
+ 	    touch_rd(st.gpio, TOUCH_GPIO_IO(90)));
+ 	/* Keep the IC in reset while its rails settle; IRQ stays an input. */
+ 	touch_gpio(9, 0, 3, 3, false, false); /* IRQ input, 8 mA, pull-up */
+ 	touch_gpio(8, 0, 3, 3, true, false);
+-	int power_error = sweet_rpmh_vreg_enable("ldoc11", 3200);
++	int power_error = sweet_rpmh_vreg_enable("ldoc7", 3200);
+ 	if (power_error) {
+-		printf("SWEET TOUCH: L11C RPMh enable failed %d; probes skipped\n", power_error);
++		printf("SWEET TOUCH: L7C RPMh enable failed %d; probes skipped\n", power_error);
+ 		goto out;
+ 	}
+ 	touch_gpio(90, 0, 0, 0, true, true); /* board digital power enable */
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 6be821d..f9d0f41 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -351,13 +351,20 @@ OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDEventService);
+  */
+ #define SWEET_TOUCH_FINGERS 10
+ /*
+- * Contacts that start this close to a panel edge (pixels, ~3 mm) carry
+- * kIOHIDDigitizerEventFromEdgeTip for their whole life, as Apple's touch
+- * firmware reports them. UIKit derives UITouch's edge type from that bit
+- * (_UIEventHIDTouchEdgeTypeForHIDEvent); without it there is no home or
+- * app-switcher gesture.
++ * Edge bands in panel pixels on the 1080x2400 panel: the status-bar pull band is
++ * ~44 pt (132 px), the bottom home band 20 pt (60 px), the side back-swipe band
++ * 20 pt (58 px). The previous 48 px band was only 16 pt at the top, so a pull
++ * that started on the status bar scrolled the page instead of opening the shade.
++ * Contacts that start in a band carry kIOHIDDigitizerEventFromEdgeTip for their
++ * whole life, as Apple's touch firmware reports them. UIKit derives UITouch's
++ * edge type from that bit (_UIEventHIDTouchEdgeTypeForHIDEvent); without it
++ * there is no home, app-switcher or control-centre gesture.
+  */
+-#define SWEET_TOUCH_EDGE_PX 48
++#define SWEET_TOUCH_EDGE_TOP    132
++#define SWEET_TOUCH_EDGE_BOTTOM 60
++#define SWEET_TOUCH_EDGE_SIDE   58
++#define SWEET_TOUCH_PANEL_W     1080
++#define SWEET_TOUCH_PANEL_H     2400
+ extern "C" void sweet_fb_logical_size(uint32_t panelW, uint32_t panelH, uint32_t *w, uint32_t *h);
+ extern "C" bool sweet_fb_scaled(void);
+ 
+@@ -467,8 +474,8 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	x = x < 0 ? 0 : (x > SWEET_TOUCH_PANEL_W - 1 ? SWEET_TOUCH_PANEL_W - 1 : x);
++	y = y < 0 ? 0 : (y > SWEET_TOUCH_PANEL_H - 1 ? SWEET_TOUCH_PANEL_H - 1 : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+@@ -485,8 +492,10 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		fEdge[finger] = x < SWEET_TOUCH_EDGE_SIDE ||
++		    x > SWEET_TOUCH_PANEL_W - 1 - SWEET_TOUCH_EDGE_SIDE ||
++		    y < SWEET_TOUCH_EDGE_TOP ||
++		    y > SWEET_TOUCH_PANEL_H - 1 - SWEET_TOUCH_EDGE_BOTTOM;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);

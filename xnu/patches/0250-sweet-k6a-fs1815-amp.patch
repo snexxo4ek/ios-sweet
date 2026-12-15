@@ -1,0 +1,492 @@
+# sweet_k6a (Redmi Note 12 Pro 4G, SM7150): the stock DTB replaces sweet's two Awinic
+# AW88263S (aw882xx_smartpa@34/@35) with two FourSemi FS1815 (foursemi,fs16xx@34/@35,
+# fsm,rst-gpio 64/72), same QUP0 SE4 I2C bus and Primary MI2S. Their protocol is
+# one-byte register pointer + 16-bit big-endian value; the identity is DEVID (0x01) low
+# byte 0x12 and the vendor init is reset -> CHIPINI handshake -> SPKCOEF -> common/scene
+# register tables -> shut down; start-up is SYSCTRL 0x008F, PWRCTRL 0, and this part has
+# no volume register (Android's fsm_config_vol returns early when is1820).
+#
+# The kernel gets a second portable model, bsd/dev/sweet_fs1815.c, built from the public
+# FourSemi ABI (fs1815.c, fsm_core.c, fsm_i2c.c, fsm-dev.h). It never embeds vendor values:
+# tools/fsm2sweet.py verifies fs1815.fsm's CRC16 and emits SPKCOEF + common + Music scene
+# as fsm reg_unit records for SWEET_AMP_LOAD; tools/check-sweet-amp-model.py keeps the
+# kernel copy identical to userspace/adsp. The controller identifies the PA after reset
+# (AW882xx 0x2032 at reg 0x00, FS1815 0x12 in reg 0x01) because sweet and sweet_k6a share
+# it, then uses the matching prepare/start/poll/stop. FS1815 faults are the documented
+# 0x0200..0x0B00 STATUS codes; unknown bits do not stop output.
+#
+# Also: SWEET_AMP_PROFILE_MAX 64 -> 256 (the FS1815 common+scene tables exceed 64; AW2032
+# still validates at most 64), and sweetamp=1's read-only probe reports FS1815 identity.
+#
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -124,6 +124,7 @@
+ bsd/dev/sweet_haptic.c			standard
+ bsd/dev/sweet_amp.c			standard
+ bsd/dev/sweet_aw2032.c		standard
++bsd/dev/sweet_fs1815.c		standard
+ bsd/dev/sweet_pcm_dev.c		standard
+ bsd/dev/sweet_audiohal.c		standard
+ bsd/dev/sweet_files.c			standard
+diff --git a/bsd/dev/sweet_amp.c b/bsd/dev/sweet_amp.c
+index 5f177b3..2d27888 100644
+--- a/bsd/dev/sweet_amp.c
++++ b/bsd/dev/sweet_amp.c
+@@ -3,7 +3,9 @@
+  *
+  * Sweet's two Awinic AW882xx smart PAs (Xiaomi DT aw882xx_smartpa@34 "TOP" and @35 "BOT", channel 0
+  * and 1) sit on QUP0 SE4 (qupv3_se4_i2c, i2c@0x890000, SDA/SCL GPIO 53/54 = qup04), resets on TLMM
+- * GPIO 64 and 72 (low = reset), interrupts GPIO 93 and 56. The I2S/MI2S audio comes from the ADSP
++ * GPIO 64 and 72 (low = reset), interrupts GPIO 93 and 56. sweet_k6a populates the same nodes with
++ * two FourSemi FS1815 (foursemi,fs16xx, same addresses/resets/channels); the probe distinguishes
++ * them by ID (AW882xx reg 0x00 = 0x2032, FS1815 reg 0x01 low byte = 0x12). The I2S/MI2S audio comes from the ADSP
+  * (not booted by this kernel), so nothing can be heard yet: this only checks that the bus and the
+  * amps answer, as the step before the AFE/MI2S path.
+  *
+@@ -415,20 +417,33 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
+ 		amp_gpio(amp_chips[c].reset_gpio, 0, 0, 0, true, true);
+ 		as.gpio = keep;
+ 		amp_wait(20);
+-		uint8_t v[2] = {0, 0};
++		uint8_t v[2] = {0, 0}, v1[2] = {0, 0};
+ 		int err = amp_read(amp_chips[c].addr, 0x00, false, v, 2);
+-		printf("SWEET AMP: %s @%#x: chip ID read -> %d, id %#06x\n", amp_chips[c].name, amp_chips[c].addr,
+-		    err, (v[0] << 8) | v[1]);
+-		if (!err) {
+-			char line[96];
+-			unsigned n = 0;
+-			for (uint8_t r = 0x01; r <= 0x05 && n + 12 < sizeof(line); r++) {
+-				uint8_t w[2] = {0, 0};
+-				int e = amp_read(amp_chips[c].addr, r, false, w, 2);
+-				n += (unsigned)snprintf(line + n, sizeof(line) - n, " %02x=%s%04x", r, e ? "err" : "",
+-				    e ? 0 : (w[0] << 8) | w[1]);
++		int err1 = amp_read(amp_chips[c].addr, 0x01, false, v1, 2);
++		if (!err1 && v1[1] == 0x12) {
++			/* sweet_k6a: FourSemi FS1815, DEVID low byte 0x12 at register 0x01. */
++			uint8_t rev[2] = {0, 0}, spk[2] = {0, 0};
++			int re = amp_read(amp_chips[c].addr, 0x02, false, rev, 2);
++			int se = amp_read(amp_chips[c].addr, 0x14, false, spk, 2);
++			printf("SWEET AMP: %s @%#x: FS1815 id %#06x revid %s%04x status=%s%04x spkcoef=%s%04x\n",
++			    amp_chips[c].name, amp_chips[c].addr, (v1[0] << 8) | v1[1],
++			    re ? "err" : "", re ? 0 : (rev[0] << 8) | rev[1],
++			    err ? "err" : "", err ? 0 : (v[0] << 8) | v[1],
++			    se ? "err" : "", se ? 0 : (spk[0] << 8) | spk[1]);
++		} else {
++			printf("SWEET AMP: %s @%#x: chip ID read -> %d, id %#06x\n", amp_chips[c].name, amp_chips[c].addr,
++			    err, (v[0] << 8) | v[1]);
++			if (!err) {
++				char line[96];
++				unsigned n = 0;
++				for (uint8_t r = 0x01; r <= 0x05 && n + 12 < sizeof(line); r++) {
++					uint8_t w[2] = {0, 0};
++					int e = amp_read(amp_chips[c].addr, r, false, w, 2);
++					n += (unsigned)snprintf(line + n, sizeof(line) - n, " %02x=%s%04x", r, e ? "err" : "",
++					    e ? 0 : (w[0] << 8) | w[1]);
++				}
++				printf("SWEET AMP: %s regs:%s\n", amp_chips[c].name, line);
+ 			}
+-			printf("SWEET AMP: %s regs:%s\n", amp_chips[c].name, line);
+ 		}
+ 		as.dead = false;    /* a NACK on one amp must not hide the other */
+ 		as.gpio = north;
+diff --git a/bsd/dev/sweet_amp_control.inc b/bsd/dev/sweet_amp_control.inc
+index dd78db4..fe0cfe5 100644
+--- a/bsd/dev/sweet_amp_control.inc
++++ b/bsd/dev/sweet_amp_control.inc
+@@ -6,15 +6,21 @@
+ #include <sys/proc.h>
+ #include <kern/locks.h>
+ #include "sweet_aw2032.h"
++#include "sweet_fs1815.h"
+ #include "sweet_amp_ctl.h"
++/* sweet: two AW88263S. sweet_k6a: two FourSemi FS1815 on the same bus, resets and
++ * channels. The same controller serves both boards, so the chip is identified after
++ * reset at prepare time instead of being compiled in. */
++enum { AMP_CHIP_NONE, AMP_CHIP_AW882XX, AMP_CHIP_FS1815 };
+ static LCK_GRP_DECLARE(amp_control_group,"sweet_amp_control");
+ static LCK_MTX_DECLARE(amp_control_lock,&amp_control_group);
+ static struct {
+     vm_offset_t north;
+     struct sweet_aw2032 amp[2];
++    struct sweet_fs1815 fs[2];
+     struct sweet_amp_profile profile[2];
+     uint32_t saved[6],saved_io[6];
+-    uint32_t loaded,prepared,active,expired;
++    uint32_t loaded,prepared,active,expired,chip[2];
+     uint64_t deadline;
+     bool ready,claimed,opened;
+     int owner;
+@@ -46,8 +52,10 @@ static void amp_control_sleep(void *ctx __unused,unsigned ms){amp_wait(ms);}
+ static void amp_control_stop(void)
+ {
+     for(unsigned c=0;c<2;c++){
+-        if(ac.amp[c].io.reset)sweet_aw2032_stop(&ac.amp[c]);
++        if(ac.chip[c]==AMP_CHIP_FS1815)sweet_fs1815_stop(&ac.fs[c]);
++        else if(ac.chip[c]==AMP_CHIP_AW882XX && ac.amp[c].io.reset)sweet_aw2032_stop(&ac.amp[c]);
+         else if(ac.north)(void)amp_control_reset((void *)(uintptr_t)c,1);
++        ac.chip[c]=AMP_CHIP_NONE;
+     }
+     ac.prepared=ac.active=0;
+     if(ac.claimed){
+@@ -88,6 +96,30 @@ static int amp_control_bus(void)
+     for(unsigned c=0;c<2;c++)if(amp_control_reset((void *)(uintptr_t)c,1)){amp_control_stop();return EIO;}
+     return 0;
+ }
++static int amp_control_identify(unsigned c)
++{
++    uint16_t id0=0,id1=0;
++    ac.chip[c]=AMP_CHIP_NONE;
++    if(amp_control_reset((void *)(uintptr_t)c,1))return EIO;
++    amp_wait(10);
++    if(amp_control_reset((void *)(uintptr_t)c,0))return EIO;
++    amp_wait(20);
++    int e1=amp_control_read((void *)(uintptr_t)c,0x01,&id1);
++    int e0=amp_control_read((void *)(uintptr_t)c,0x00,&id0);
++    if(!e0 && id0==0x2032u){
++        ac.chip[c]=AMP_CHIP_AW882XX;
++        printf("SWEET AMP: channel %u AW882xx id %#06x\n",c,id0);
++        return 0;
++    }
++    if(!e1 && (id1&0xffu)==0x12u){
++        ac.chip[c]=AMP_CHIP_FS1815;
++        printf("SWEET AMP: channel %u FS1815 id %#06x\n",c,id1);
++        return 0;
++    }
++    printf("SWEET AMP: channel %u no known PA (reg01=%s%04x reg00=%s%04x)\n",c,
++        e1?"err ":"",e1?0:id1,e0?"err ":"",e0?0:id0);
++    return ENODEV;
++}
+ static int amp_control_open(dev_t d __unused,int f __unused,int t __unused,struct proc *p)
+ {
+     if(!p)return EPERM;
+@@ -119,9 +151,16 @@ static int amp_control_ioctl(dev_t d __unused,u_long cmd,caddr_t data,int f __un
+         if(ac.prepared){e=EBUSY;break;}
+         e=amp_control_bus();if(e)break;
+         for(unsigned c=0;c<2;c++)if(mask&(1u<<c)){
+-            struct sweet_aw_io io={(void *)(uintptr_t)c,amp_control_read,amp_control_write,amp_control_reset,amp_control_sleep};
+-            struct sweet_aw_profile v={ac.profile[c].records,ac.profile[c].count};
+-            if(sweet_aw2032_prepare(&ac.amp[c],&io,&v)){e=EIO;break;}
++            if((e=amp_control_identify(c)))break;
++            if(ac.chip[c]==AMP_CHIP_FS1815){
++                struct sweet_fs_io io={(void *)(uintptr_t)c,amp_control_read,amp_control_write,amp_control_reset,amp_control_sleep};
++                struct sweet_fs_profile v={ac.profile[c].records,ac.profile[c].count};
++                if(sweet_fs1815_prepare(&ac.fs[c],&io,&v)){e=EIO;break;}
++            }else{
++                struct sweet_aw_io io={(void *)(uintptr_t)c,amp_control_read,amp_control_write,amp_control_reset,amp_control_sleep};
++                struct sweet_aw_profile v={ac.profile[c].records,ac.profile[c].count};
++                if(sweet_aw2032_prepare(&ac.amp[c],&io,&v)){e=EIO;break;}
++            }
+         }
+         if(e)amp_control_stop();else{ac.prepared=mask;amp_control_deadline();}
+         break;
+@@ -132,7 +171,13 @@ static int amp_control_ioctl(dev_t d __unused,u_long cmd,caddr_t data,int f __un
+         struct sweet_amp_start *v=(void *)data;
+         if(!v->channels || (v->channels&~ac.prepared) || ac.expired || ac.active){e=EINVAL;break;}
+         for(unsigned c=0;c<2;c++)if(v->channels&(1u<<c)){
+-            if(sweet_aw2032_start(&ac.amp[c],v->attenuation_eighth_db)){e=EIO;break;}
++            if(ac.chip[c]==AMP_CHIP_FS1815){
++                /* FS1815 has no volume register: the vendor scene is the level. */
++                printf("SWEET AMP: channel %u FS1815 start; scene gain, attenuation %u not applied\n",c,v->attenuation_eighth_db);
++                if(sweet_fs1815_start(&ac.fs[c],v->attenuation_eighth_db)){e=EIO;break;}
++            }else if(ac.chip[c]==AMP_CHIP_AW882XX){
++                if(sweet_aw2032_start(&ac.amp[c],v->attenuation_eighth_db)){e=EIO;break;}
++            }else{e=ENODEV;break;}
+         }
+         if(e)amp_control_stop();else{ac.active=v->channels;amp_control_deadline();}
+         break;
+@@ -141,7 +186,7 @@ static int amp_control_ioctl(dev_t d __unused,u_long cmd,caddr_t data,int f __un
+     case SWEET_AMP_STATUS:{
+         struct sweet_amp_status *v=(void *)data;memset(v,0,sizeof(*v));
+         v->prepared=ac.prepared;v->active=ac.active;v->expired=ac.expired;v->bus_dead=as.dead;
+-        for(unsigned c=0;c<2;c++)v->sysst[c]=ac.amp[c].last_status;break;
++        for(unsigned c=0;c<2;c++)v->sysst[c]=ac.chip[c]==AMP_CHIP_FS1815?ac.fs[c].last_status:ac.amp[c].last_status;break;
+     }
+     default:e=ENOTTY;break;
+     }
+@@ -159,9 +204,14 @@ static void amp_control_watch(void *arg __unused,wait_result_t wr __unused)
+         if(ac.prepared && mach_absolute_time()>=ac.deadline){
+             amp_control_stop();++ac.expired;printf("SWEET AMP: heartbeat expired; both amps reset\n");
+         }else if(ac.active){
+-            for(unsigned c=0;c<2;c++)if((ac.active&(1u<<c)) && sweet_aw2032_poll(&ac.amp[c])){
+-                printf("SWEET AMP: channel %u clock/fault check failed (%#x); both amps reset\n",c,ac.amp[c].last_status);
+-                amp_control_stop();++ac.expired;break;
++            for(unsigned c=0;c<2;c++)if(ac.active&(1u<<c)){
++                int bad=ac.chip[c]==AMP_CHIP_FS1815?sweet_fs1815_poll(&ac.fs[c]):
++                    ac.chip[c]==AMP_CHIP_AW882XX?sweet_aw2032_poll(&ac.amp[c]):-1;
++                if(bad){
++                    uint16_t st=ac.chip[c]==AMP_CHIP_FS1815?ac.fs[c].last_status:ac.amp[c].last_status;
++                    printf("SWEET AMP: channel %u clock/fault check failed (%#x); both amps reset\n",c,st);
++                    amp_control_stop();++ac.expired;break;
++                }
+             }
+         }
+         lck_mtx_unlock(&amp_control_lock);
+diff --git a/bsd/dev/sweet_amp_ctl.h b/bsd/dev/sweet_amp_ctl.h
+index d150a71..9a06990 100644
+--- a/bsd/dev/sweet_amp_ctl.h
++++ b/bsd/dev/sweet_amp_ctl.h
+@@ -9,7 +9,10 @@
+ #include <sys/ioctl.h>
+ #endif
+ #define SWEET_AMP_DEVICE "/dev/sweet-amp"
+-#define SWEET_AMP_PROFILE_MAX 64u
++/* AW2032: 4-byte (register LE16, value LE16) profile records, at most 64.
++ * FS1815 (sweet_k6a): 4-byte .fsm reg_unit records (addr:8,pos:4,len:4,value:16,
++ * little endian) from tools/fsm2sweet.py; the common + scene tables need 256. */
++#define SWEET_AMP_PROFILE_MAX 256u
+ struct sweet_amp_profile {uint32_t channel,count;uint8_t records[SWEET_AMP_PROFILE_MAX*4];};
+ struct sweet_amp_start {uint32_t channels,attenuation_eighth_db;};
+ struct sweet_amp_status {uint32_t prepared,active,expired,bus_dead;uint32_t sysst[2];};
+diff --git a/bsd/dev/sweet_fs1815.c b/bsd/dev/sweet_fs1815.c
+new file mode 100644
+index 0000000..3ddf111
+--- /dev/null
++++ b/bsd/dev/sweet_fs1815.c
+@@ -0,0 +1,196 @@
++/* SPDX-License-Identifier: MIT */
++/* Functional implementation from the public FourSemi FS1815 register ABI:
++ * fs1815.c, fsm_core.c, fsm_i2c.c and fsm-dev.h in
++ * MiCode/vendor_qcom_opensource_audio-kernel (techpack/audio/asoc/codecs/fs1815).
++ * One-byte register pointer, 16-bit big-endian value. No vendor preset values are
++ * embedded: tools/fsm2sweet.py converts the device's fs1815.fsm (SPKCOEF, common and
++ * Music scene tables) into the 4-byte records this driver replays. Bounded
++ * diagnostic, like the AW2032 model: output only under the kernel controller's
++ * heartbeat, fault poll and hardware reset. */
++#include "sweet_fs1815.h"
++#ifdef KERNEL
++#include <sys/systm.h>
++#else
++#include <string.h>
++#endif
++#define FW_STATUS 0x00u
++#define FW_DEVID  0x01u
++#define FW_REVID  0x02u
++#define FW_CHIPINI 0x0eu
++#define FW_PWRCTRL 0x10u
++#define FW_SYSCTRL 0x11u
++#define FW_SPKCOEF 0x14u
++#define FW_BSGCTRL 0xbcu
++static uint32_t e32(const uint8_t *p)
++{
++ return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;
++}
++static uint16_t get_bf(uint16_t bf,uint16_t val)
++{
++ unsigned len=(bf>>12)&0xfu,pos=(bf>>8)&0xfu;
++ uint16_t msk=(uint16_t)(((1u<<(len+1))-1u)<<pos);
++ return (uint16_t)((val&msk)>>pos);
++}
++static uint16_t set_bf(uint16_t val,uint16_t bf,uint16_t bits)
++{
++ unsigned len=(bf>>12)&0xfu,pos=(bf>>8)&0xfu;
++ uint16_t msk=(uint16_t)(((1u<<(len+1))-1u)<<pos);
++ return (uint16_t)((val&~msk)|((bits<<pos)&msk));
++}
++static void sleep_ms(struct sweet_fs1815 *a,unsigned n){a->io.sleep_ms(a->io.ctx,n);}
++/* fs1815_regs_compat_v1: REVID 0x0011 re-maps two boost/AGC fields. */
++static uint16_t compat_v1(unsigned addr,unsigned pos,unsigned len,uint16_t val)
++{
++ if(addr==0x20){
++  if(pos<=8 && pos+len>=12){
++   uint16_t bf=(uint16_t)(((8-pos)<<8)|0x4000u|addr);
++   unsigned v=get_bf(bf,val);
++   if(v<=0x07)v=v;
++   else if(v<=0x0f)v+=2;
++   else if(v<=0x17)v+=4;
++   else if(v==0x18)v=0x1e;
++   else v=0x1f;
++   val=set_bf(val,bf,(uint16_t)v);
++  }
++ }else if(addr>=0x59 && addr<=0x5c){
++  if(pos==0 && len>=3){
++   uint16_t bf=(uint16_t)(0x3000u|addr);
++   unsigned v=get_bf(bf,val);
++   if(v<=0x2)v=v*2+1;
++   else if(v<=0x4)v=0x6;
++   else if(v<=0x9)v+=2;
++   else if(v<=0xb)v=0xc;
++   else v=0xe;
++   val=set_bf(val,bf,(uint16_t)v);
++  }
++ }
++ return val;
++}
++int sweet_fs_profile_check(const struct sweet_fs_profile *p)
++{
++ int spkcoef=0;
++ if(!p || !p->records || !p->count || p->count>SWEET_FS_PROFILE_MAX)return -1;
++ for(size_t i=0;i<p->count;i++){
++  uint32_t e=e32(p->records+4*i);
++  unsigned addr=e&0xffu,pos=(e>>8)&0xfu,len=(e>>12)&0xfu;
++  uint16_t val=(uint16_t)(e>>16);
++  if(pos==0xfu){
++   if(len==1){if(val>50)return -1;}          /* delay, ms */
++   else if(len==2){if(((val>>12)&0xfu)>7)return -1;} /* wait bits */
++   else return -1;
++   continue;
++  }
++  /* Identity, status, init and OTP-key registers are never profile data. */
++  if(addr==FW_STATUS || addr==FW_DEVID || addr==FW_REVID || addr==FW_CHIPINI ||
++     addr==0x03u || addr==0x04u || addr==0x07u || addr==0x1fu)return -1;
++  if(pos+len>15u || (len==15u && pos!=0u))return -1;
++  if(addr==FW_SPKCOEF && pos==0u && len==15u)spkcoef=1;
++ }
++ return spkcoef?0:-1;
++}
++static int apply(struct sweet_fs1815 *a,uint32_t e)
++{
++ unsigned addr=e&0xffu,pos=(e>>8)&0xfu,len=(e>>12)&0xfu;
++ uint16_t val=(uint16_t)(e>>16);
++ if(pos==0xfu){
++  if(len==1){sleep_ms(a,val);return 0;}
++  if(len==2){
++   /* reg_wait: val[7:0] expected, pos[11:8], len[15:12] (bits-1). */
++   unsigned wpos=(val>>8)&0xfu,wlen=(val>>12)&0xfu,want=val&0xffu;
++   uint16_t msk=(uint16_t)((1u<<(wlen+1))-1u);
++   for(unsigned i=0;i<35;i++){
++    uint16_t v;
++    sleep_ms(a,1);
++    if(a->io.read(a->io.ctx,(uint8_t)addr,&v))return -1;
++    if(((v>>wpos)&msk)==want)break;
++   }
++   return 0;
++  }
++  return 0; /* other special operations are not used by this part */
++ }
++ if(a->revid==0x0011u)val=compat_v1(addr,pos,len,val);
++ if(pos==0u && len==15u)
++  return a->io.write(a->io.ctx,(uint8_t)addr,val)?-1:0;
++ uint16_t mask=(uint16_t)(((1u<<(len+1))-1u)<<pos);
++ uint16_t old;
++ if(a->io.read(a->io.ctx,(uint8_t)addr,&old))return -1;
++ return a->io.write(a->io.ctx,(uint8_t)addr,
++     (uint16_t)((old&~mask)|(((uint32_t)val<<pos)&mask)))?-1:0;
++}
++void sweet_fs1815_stop(struct sweet_fs1815 *a)
++{
++ if(!a || !a->io.reset)return;
++ if(a->verified && a->io.write && a->io.sleep_ms){
++  (void)a->io.write(a->io.ctx,FW_PWRCTRL,0x0001);
++  (void)a->io.write(a->io.ctx,FW_SYSCTRL,0x0000);
++  sleep_ms(a,10);
++ }
++ (void)a->io.reset(a->io.ctx,1);
++ a->active=a->prepared=a->verified=0;
++}
++int sweet_fs1815_prepare(struct sweet_fs1815 *a,const struct sweet_fs_io *io,
++    const struct sweet_fs_profile *p)
++{
++ if(!a || !io || !io->read || !io->write || !io->reset || !io->sleep_ms ||
++    sweet_fs_profile_check(p))return -1;
++ memset(a,0,sizeof(*a));a->io=*io;
++ if(io->reset(io->ctx,1))return -1;
++ sleep_ms(a,10);
++ if(io->reset(io->ctx,0))goto reset_only;
++ sleep_ms(a,1);
++ uint16_t id=0;
++ if(io->read(io->ctx,FW_DEVID,&id) || (id&0xffu)!=0x12u)goto reset_only;
++ if(io->read(io->ctx,FW_REVID,&a->revid))goto reset_only;
++ /* fs1815_i2c_reset: 0x10=2 (the first write may NACK), dummy read, 15 ms, then
++  * 0x10=1 and CHIPINI=0x0003/0x0300 means the internal init finished. */
++ int done=0;
++ for(unsigned attempt=0;attempt<5 && !done;attempt++){
++  uint16_t v=0;
++  (void)io->write(io->ctx,FW_PWRCTRL,0x0002);
++  (void)io->read(io->ctx,FW_PWRCTRL,&v);
++  sleep_ms(a,15);
++  if(io->write(io->ctx,FW_PWRCTRL,0x0001))continue;
++  if(!io->read(io->ctx,FW_CHIPINI,&v) && (v==0x0003u || v==0x0300u))done=1;
++ }
++ if(!done)goto reset_only;
++ for(size_t i=0;i<p->count;i++)if(apply(a,e32(p->records+4*i)))goto reset_only;
++ a->verified=1;
++ /* Android shuts the freshly initialized chip down until start_up. */
++ (void)io->write(io->ctx,FW_PWRCTRL,0x0001);
++ (void)io->write(io->ctx,FW_SYSCTRL,0x0000);
++ sleep_ms(a,10);
++ a->prepared=1;
++ return 0;
++reset_only:
++ (void)io->reset(io->ctx,1);
++ return -1;
++}
++int sweet_fs1815_start(struct sweet_fs1815 *a,unsigned attenuation)
++{
++ (void)attenuation; /* the vendor scene sets the level; this part has no volume register */
++ if(!a || !a->prepared || a->active)return -1;
++ if(a->revid==0x0011u && a->io.write(a->io.ctx,FW_BSGCTRL,0x9433))goto fail;
++ if(a->io.write(a->io.ctx,FW_SYSCTRL,0x008f))goto fail;
++ if(a->io.write(a->io.ctx,FW_PWRCTRL,0x0000))goto fail;
++ sleep_ms(a,10);
++ a->active=1;
++ return 0;
++fail:
++ sweet_fs1815_stop(a);
++ return -1;
++}
++int sweet_fs1815_poll(struct sweet_fs1815 *a)
++{
++ if(!a || !a->active)return -1;
++ uint16_t s;
++ if(a->io.read(a->io.ctx,FW_STATUS,&s)){sweet_fs1815_stop(a);return -1;}
++ a->last_status=s;
++ /* Documented FS1815_STATUS fault codes; unknown bits and 0 are not faults. */
++ switch(s&0x0f00u){
++ case 0x0200u:case 0x0300u:case 0x0400u:case 0x0500u:
++ case 0x0800u:case 0x0900u:case 0x0a00u:case 0x0b00u:
++  sweet_fs1815_stop(a);return -1;
++ default:
++  return 0;
++ }
++}
+diff --git a/bsd/dev/sweet_fs1815.h b/bsd/dev/sweet_fs1815.h
+new file mode 100644
+index 0000000..e9f4170
+--- /dev/null
++++ b/bsd/dev/sweet_fs1815.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef SWEET_FS1815_H
++#define SWEET_FS1815_H
++#ifdef KERNEL
++#include <sys/types.h>
++#else
++#include <stddef.h>
++#include <stdint.h>
++#endif
++/*
++ * FourSemi FS1815 smart PA (sweet_k6a: fs1815@0x34 TOP, fs1815@0x35 BOT, resets on
++ * TLMM GPIO 64 and 72, same QUP0 SE4 I2C bus as the Awinic AW882xx on sweet).
++ * The register preset comes from the device's own fs1815.fsm (common + Music scene)
++ * through tools/fsm2sweet.py; no vendor values are embedded here.
++ */
++#define SWEET_FS_PROFILE_MAX 256u
++/* 4-byte entries copied from the .fsm: addr:8, pos:4, len:4, value:16 (little endian).
++ * pos=0xF,len=1 is a delay in ms; pos=0xF,len=2 waits for a bit field. */
++struct sweet_fs_profile {const uint8_t *records;size_t count;};
++struct sweet_fs_io {
++ void *ctx;
++ int (*read)(void *,uint8_t,uint16_t *);
++ int (*write)(void *,uint8_t,uint16_t);
++ int (*reset)(void *,int asserted);
++ void (*sleep_ms)(void *,unsigned);
++};
++struct sweet_fs1815 {
++ struct sweet_fs_io io;
++ unsigned prepared,active,verified;
++ uint16_t revid,last_status;
++};
++/* Profile sanity only: writable control registers, no ID/status/init/OTP access,
++ * bounded delays, and the vendor SPKCOEF (register 0x14) must be present. */
++int sweet_fs_profile_check(const struct sweet_fs_profile *);
++/* External reset, ID/REVID check, the fs1815_i2c_reset handshake, then the caller's
++ * register preset under power-down. The chip is left shut down (muted). */
++int sweet_fs1815_prepare(struct sweet_fs1815 *,const struct sweet_fs_io *,const struct sweet_fs_profile *);
++/* SYSCTRL all-enable, power up: the vendor scene's gain is the output level, so the
++ * caller's attenuation cannot make it louder and is not applied (Android does the
++ * same for this part: fsm_config_vol returns early when is1820). */
++int sweet_fs1815_start(struct sweet_fs1815 *,unsigned attenuation_eighth_db);
++int sweet_fs1815_poll(struct sweet_fs1815 *);
++void sweet_fs1815_stop(struct sweet_fs1815 *);
++#endif
